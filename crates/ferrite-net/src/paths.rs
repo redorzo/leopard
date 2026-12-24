@@ -41,17 +41,25 @@ pub fn sanitize(path: &str) -> Result<PathBuf, PathError> {
     Ok(out)
 }
 
-/// Comme [`sanitize`], mais refuse aussi les noms réservés aux fichiers partiels
-/// et la racine elle-même (pour les écritures, renommages, suppressions).
+/// Comme [`sanitize`], mais refuse aussi la racine elle-même et tout composant
+/// réservé aux fichiers partiels (pour les écritures, renommages, suppressions).
+/// Tous les composants sont contrôlés (`x/.a.ferrite-part/y` créerait sinon un
+/// dossier invisible), sans tenir compte de la casse (APFS l'ignore).
 pub fn sanitize_target(path: &str) -> Result<PathBuf, PathError> {
     let p = sanitize(path)?;
     if p.as_os_str() == "." {
         return Err(PathError::Reserved);
     }
-    if p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(PART_SUFFIX)) {
+    if p.components().any(|c| is_part_name(&c.as_os_str().to_string_lossy())) {
         return Err(PathError::Reserved);
     }
     Ok(p)
+}
+
+/// Nom réservé à un fichier partiel (`*.ferrite-part`, casse ignorée).
+pub fn is_part_name(name: &str) -> bool {
+    let (b, s) = (name.as_bytes(), PART_SUFFIX.as_bytes());
+    b.len() >= s.len() && b[b.len() - s.len()..].eq_ignore_ascii_case(s)
 }
 
 /// Joint deux chemins distants.
@@ -93,6 +101,11 @@ mod tests {
         assert_eq!(sanitize("./a//b/").unwrap(), PathBuf::from("a/b"));
         assert_eq!(sanitize_target(""), Err(PathError::Reserved));
         assert_eq!(sanitize_target("x/.f.ferrite-part"), Err(PathError::Reserved));
+        assert_eq!(sanitize_target("x/.f.ferrite-part/y"), Err(PathError::Reserved));
+        assert_eq!(sanitize_target("x/.f.FERRITE-PART"), Err(PathError::Reserved));
+        assert_eq!(sanitize_target("/Users/x/Library").unwrap(), PathBuf::from("Users/x/Library"));
+        assert!(is_part_name(".été.ferrite-part"));
+        assert!(!is_part_name("é"));
     }
 
     #[test]

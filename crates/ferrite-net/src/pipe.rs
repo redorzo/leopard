@@ -127,6 +127,7 @@ pub struct WriterResult {
 /// Écrit les blocs reçus dans `file` à partir de `offset` (le préfixe existant
 /// est haché d'abord). Décompression bornée : une « bombe » zstd ne peut pas
 /// dépasser [`CHUNK_SIZE`] par bloc. `max_bytes` plafonne le total accepté.
+#[allow(clippy::type_complexity)]
 pub fn spawn_writer(
     file: std::fs::File,
     offset: u64,

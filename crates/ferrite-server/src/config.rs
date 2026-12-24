@@ -24,8 +24,12 @@ pub struct Config {
     /// Exige la validation d'adresse QUIC (Retry) : bloque l'usurpation d'IP
     /// et l'amplification, au prix d'un aller-retour à la connexion.
     pub require_address_validation: bool,
-    /// `fsync` de chaque fichier reçu avant de le publier (plus lent, plus durable).
+    /// `fsync` de chaque fichier reçu (et de son dossier) avant de le publier
+    /// (plus lent, plus durable).
     pub fsync: bool,
+    /// Taille maximale du cache de miniatures, en Mio (les plus anciennes sont
+    /// supprimées au-delà).
+    pub thumb_cache_mb: u64,
     #[serde(rename = "share")]
     pub shares: Vec<ShareConfig>,
 }
@@ -43,6 +47,7 @@ impl Default for Config {
             handshake_timeout_secs: 10,
             require_address_validation: true,
             fsync: false,
+            thumb_cache_mb: 5 * 1024,
             shares: Vec::new(),
         }
     }
@@ -81,6 +86,14 @@ impl Config {
             anyhow::ensure!(s.path.is_absolute(), "le chemin du partage « {} » doit être absolu", s.name);
         }
         self.listen.parse::<std::net::SocketAddr>().with_context(|| format!("adresse d'écoute invalide : {}", self.listen))?;
+        anyhow::ensure!(self.max_connections >= 1, "max_connections doit valoir au moins 1");
+        anyhow::ensure!(
+            self.ban_seconds <= crate::guard::MAX_BAN.as_secs(),
+            "ban_seconds trop grand (maximum {} s, soit un an)",
+            crate::guard::MAX_BAN.as_secs()
+        );
+        anyhow::ensure!((1..=300).contains(&self.handshake_timeout_secs), "handshake_timeout_secs doit être compris entre 1 et 300");
+        anyhow::ensure!(self.thumb_cache_mb >= 1, "thumb_cache_mb doit valoir au moins 1");
         Ok(())
     }
 

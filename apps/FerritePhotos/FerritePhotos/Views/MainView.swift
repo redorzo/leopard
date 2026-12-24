@@ -5,6 +5,7 @@ struct MainView: View {
     @State private var tab = 0
 
     var body: some View {
+        @Bindable var model = model
         ZStack {
             TabView(selection: $tab) {
                 FeedView()
@@ -38,6 +39,10 @@ struct MainView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: model.presentation)
+        // Échec d'un nouveau lien : la session en cours reste utilisable.
+        .sheet(item: $model.sessionError) { e in
+            ConnectionErrorSheet(error: e)
+        }
     }
 }
 

@@ -135,6 +135,9 @@ impl Client {
             match proto::check(proto::read_msg(&mut recv).await?)? {
                 Msg::Entries { entries, done } => {
                     out.extend(entries);
+                    if out.len() > MAX_LISTED {
+                        bail!("réponse du serveur trop volumineuse (plus de {MAX_LISTED} éléments)");
+                    }
                     if done {
                         return Ok(out);
                     }
@@ -186,6 +189,9 @@ impl Client {
             match proto::check(proto::read_msg(&mut recv).await?)? {
                 Msg::MediaEntries { items, done } => {
                     out.extend(items);
+                    if out.len() > MAX_LISTED {
+                        bail!("réponse du serveur trop volumineuse (plus de {MAX_LISTED} éléments)");
+                    }
                     if done {
                         return Ok(out);
                     }
@@ -252,18 +258,18 @@ impl Client {
         }
 
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part)?;
+        // Sans reprise prévue, le partiel disparaît sur tout échec (erreur,
+        // annulation, futur abandonné) : pas de fichier caché de 50 Go oublié.
+        let mut guard = PartGuard { path: part.clone(), armed: !resume };
         file.set_len(offset)?;
         progress.add_bytes(offset);
         let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), Some(progress.clone()));
 
+        let mut cancel = Canceller::new(progress);
         let mut buf = Vec::new();
         let outcome: Result<([u8; 32], u64)> = async {
             loop {
-                if progress.is_cancelled() {
-                    let _ = recv.stop(0u32.into());
-                    bail!("annulé");
-                }
-                match proto::read_frame(&mut recv, &mut buf).await? {
+                match cancel.run(proto::read_frame(&mut recv, &mut buf)).await? {
                     None => bail!("flux terminé prématurément"),
                     Some((kind::MSG, len)) => match proto::check(proto::decode(&buf[..len])?)? {
                         Msg::ReadDone { hash, bytes } => return Ok((hash, bytes)),
@@ -272,21 +278,23 @@ impl Client {
                     Some((k, len)) => {
                         let mut data = std::mem::take(&mut buf);
                         data.truncate(len);
-                        tx.send((k, data)).await.map_err(|_| anyhow!("écriture locale interrompue"))?;
+                        cancel
+                            .run(async { tx.send((k, data)).await.map_err(|_| anyhow!("écriture locale interrompue")) })
+                            .await?;
                     }
                 }
             }
         }
         .await;
+        if outcome.is_err() {
+            let _ = recv.stop(0u32.into());
+        }
         drop(tx);
         let written = writer.await?;
 
         let (hash, bytes) = match outcome {
             Ok(v) => v,
             Err(e) => {
-                if !resume {
-                    let _ = std::fs::remove_file(&part);
-                }
                 // Une erreur d'écriture locale est plus parlante que « flux interrompu ».
                 if let Err(we) = written {
                     return Err(anyhow!(we).context(format!("écriture de {}", dest.display())));
@@ -296,7 +304,8 @@ impl Client {
         };
         let w = written.with_context(|| format!("écriture de {}", dest.display()))?;
         if w.hash != hash || w.bytes != bytes || offset + bytes != size {
-            let _ = std::fs::remove_file(&part);
+            // Contenu faux : inutile de le garder pour une reprise.
+            guard.armed = true;
             return Err(RemoteError { code: ErrorCode::Integrity, message: "somme de contrôle BLAKE3 invalide".into() }.into());
         }
         if let Some(m) = mtime {
@@ -304,11 +313,13 @@ impl Client {
         }
         drop(w);
         std::fs::rename(&part, dest).with_context(|| format!("renommage vers {}", dest.display()))?;
+        guard.armed = false;
         Ok(())
     }
 
     /// Envoie un fichier local. Le serveur écrit dans un fichier partiel, vérifie
     /// le BLAKE3 du fichier complet puis renomme de façon atomique.
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_file(
         &self,
         local: &Path,
@@ -336,34 +347,38 @@ impl Client {
         progress.add_bytes(offset);
         let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
 
+        let mut cancel = Canceller::new(progress);
         let sent: Result<()> = async {
             loop {
-                if progress.is_cancelled() {
-                    let _ = send.reset(0u32.into());
-                    bail!("annulé");
-                }
-                match rx.recv().await {
+                match cancel.run(async { Ok(rx.recv().await) }).await? {
                     Some(Ok(ReadItem::Chunk { kind, data, raw_len })) => {
-                        proto::write_frame(&mut send, kind, &data).await?;
+                        cancel.run(proto::write_frame(&mut send, kind, &data)).await?;
                         progress.add_bytes(raw_len as u64);
                     }
                     Some(Ok(ReadItem::End { hash, bytes })) => {
-                        proto::write_msg(&mut send, &Msg::WriteDone { hash, bytes }).await?;
+                        cancel.run(proto::write_msg(&mut send, &Msg::WriteDone { hash, bytes })).await?;
                         send.finish()?;
+                        // Attendre que le serveur ait reçu toutes les données avant de
+                        // chronométrer sa réponse : le tampon d'envoi peut contenir des
+                        // dizaines de Mo sur une liaison lente (un serveur disparu est
+                        // détecté par le délai d'inactivité QUIC).
+                        cancel.run(async { send.stopped().await.map(|_| ()).map_err(anyhow::Error::from) }).await?;
                         return Ok(());
                     }
-                    Some(Err(e)) => {
-                        let _ = send.reset(0u32.into());
-                        return Err(anyhow!(e).context(format!("lecture de {}", local.display())));
-                    }
+                    Some(Err(e)) => return Err(anyhow!(e).context(format!("lecture de {}", local.display()))),
                     None => bail!("lecture interrompue"),
                 }
             }
         }
         .await;
+        if sent.is_err() {
+            let _ = send.reset(0u32.into());
+        }
 
         // Même en cas d'échec d'envoi, la réponse du serveur explique souvent pourquoi.
-        let reply = tokio::time::timeout(Duration::from_secs(if sent.is_ok() { 300 } else { 2 }), proto::read_msg(&mut recv)).await;
+        // Une fois tout reçu, le serveur n'a plus qu'à finir d'écrire et vérifier.
+        let wait = Duration::from_secs(if sent.is_ok() { 120 } else { 2 });
+        let reply = cancel.run(async { Ok(tokio::time::timeout(wait, proto::read_msg(&mut recv)).await) }).await?;
         match (sent, reply) {
             (_, Ok(Ok(Msg::Error { code, message }))) => Err(RemoteError { code, message }.into()),
             (Ok(()), Ok(Ok(Msg::Ok))) => Ok(()),
@@ -408,10 +423,70 @@ async fn authenticate(
     res
 }
 
-/// Chemin du fichier partiel caché : `dossier/.nom.ferrite-part`.
+/// Nombre maximal d'éléments accepté dans une liste envoyée par le serveur
+/// (un serveur malveillant ne doit pas pouvoir épuiser la mémoire du client).
+const MAX_LISTED: usize = 5_000_000;
+
+/// Attend un futur, mais rend la main dès que l'utilisateur annule (vérifié
+/// toutes les 100 ms) : une lecture ou une écriture réseau bloquée ne retient
+/// plus l'annulation pendant des minutes.
+struct Canceller<'a> {
+    progress: &'a Progress,
+    tick: tokio::time::Interval,
+}
+
+impl<'a> Canceller<'a> {
+    fn new(progress: &'a Progress) -> Self {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Canceller { progress, tick }
+    }
+
+    async fn run<T>(&mut self, fut: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.progress.is_cancelled() {
+            bail!("annulé");
+        }
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut fut => return r,
+                _ = self.tick.tick() => {
+                    if self.progress.is_cancelled() {
+                        bail!("annulé");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Supprime le fichier partiel à la sortie tant qu'il est « armé ».
+struct PartGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Chemin du fichier partiel caché : `dossier/.nom.ferrite-part`. Si ce nom
+/// dépasse la limite des systèmes de fichiers (255 octets), un condensé du nom
+/// le remplace : il reste déterministe, donc la reprise fonctionne toujours.
+/// Même règle côté client et côté serveur.
 pub fn part_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    dest.with_file_name(format!(".{name}{PART_SUFFIX}"))
+    let part = format!(".{name}{PART_SUFFIX}");
+    if part.len() <= crate::paths::MAX_NAME_LEN {
+        return dest.with_file_name(part);
+    }
+    let digest = blake3::hash(name.as_bytes()).to_hex();
+    dest.with_file_name(format!(".{}{PART_SUFFIX}", &digest[..32]))
 }
 
 pub fn is_not_found(e: &anyhow::Error) -> bool {

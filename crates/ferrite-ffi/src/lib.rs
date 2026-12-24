@@ -78,12 +78,22 @@ unsafe fn arg(p: *const c_char) -> Result<String, FfiError> {
 }
 
 fn client(handle: u64) -> Result<Arc<Client>, FfiError> {
-    let map = clients().lock().map_err(|_| FfiError::other("verrou"))?;
+    let mut map = clients().lock().map_err(|_| FfiError::other("verrou"))?;
     let c = map.get(&handle).cloned().ok_or(FfiError { kind: "disconnected", message: "non connecté".into(), extra: Value::Null })?;
     if c.is_closed() {
+        // Connexion morte : on la retire de la table, sinon chaque reconnexion
+        // de l'app laisserait un client de plus derrière elle.
+        map.remove(&handle);
+        c.close();
         return Err(FfiError { kind: "disconnected", message: "connexion perdue".into(), extra: Value::Null });
     }
     Ok(c)
+}
+
+/// Téléchargements en cours, annulables par jeton (0 = pas de jeton).
+fn transfers() -> &'static Mutex<HashMap<u64, Arc<Progress>>> {
+    static T: OnceLock<Mutex<HashMap<u64, Arc<Progress>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Une erreur réseau sur une connexion fermée devient « disconnected » :
@@ -127,12 +137,9 @@ pub unsafe extern "C" fn ferrite_connect(link: *const c_char, trusted_fingerprin
     respond((|| {
         let link = Link::parse(&unsafe { arg(link)? })?;
         let trusted = unsafe { arg(trusted_fingerprint)? };
+        let trusted: Option<Fingerprint> = if trusted.is_empty() { None } else { Some(trusted.parse()?) };
         let mut known = KnownServers::load();
-        let expected: Option<Fingerprint> = if trusted.is_empty() {
-            link.fingerprint.or(known.get(&link.host))
-        } else {
-            Some(trusted.parse()?)
-        };
+        let expected = known.expected_for(&link, trusted);
         let id = store::identity()?;
         let device = store::device_name();
         let res = rt().block_on(Client::connect(&link.host, expected, &id, link.invite.as_deref(), &device));
@@ -149,7 +156,9 @@ pub unsafe extern "C" fn ferrite_connect(link: *const c_char, trusted_fingerprin
                 return Err(FfiError {
                     kind: "fingerprint_mismatch",
                     message: "L'identité du serveur a changé : connexion bloquée (possible interception).".into(),
-                    extra: json!({ "expected": expected.short(), "got": got.short() }),
+                    // `got_fingerprint` : à repasser en `trusted_fingerprint` si
+                    // l'utilisateur confirme que le serveur a bien été réinstallé.
+                    extra: json!({ "expected": expected.short(), "got": got.short(), "got_fingerprint": got.to_string() }),
                 });
             }
             Err(ConnectError::Denied(reason)) => {
@@ -239,6 +248,8 @@ pub unsafe extern "C" fn ferrite_thumbnail(
 }
 
 /// Télécharge l'original (reprise automatique, intégrité BLAKE3 vérifiée).
+/// `token` (non nul) permet de l'interrompre avec [`ferrite_cancel`] ; le fichier
+/// partiel est alors gardé pour une reprise ultérieure.
 ///
 /// # Safety
 /// Paramètres : chaînes C valides (ou nulles).
@@ -248,6 +259,7 @@ pub unsafe extern "C" fn ferrite_download(
     share: *const c_char,
     path: *const c_char,
     dest_path: *const c_char,
+    token: u64,
 ) -> *mut c_char {
     respond((|| {
         let (share, path, dest) = unsafe { (arg(share)?, arg(path)?, arg(dest_path)?) };
@@ -257,20 +269,36 @@ pub unsafe extern "C" fn ferrite_download(
             std::fs::create_dir_all(dir).map_err(FfiError::other)?;
         }
         let p = Arc::new(Progress::new());
-        rt().block_on(c.download_file(&share, &path, &dest, false, true, &p))
-            .with_context(|| format!("téléchargement de {path}"))
-            .map_err(|e| net_err(&c, e))?;
+        if token != 0 {
+            transfers().lock().map_err(|_| FfiError::other("verrou"))?.insert(token, p.clone());
+        }
+        let res = rt().block_on(c.download_file(&share, &path, &dest, false, true, &p));
+        if token != 0
+            && let Ok(mut t) = transfers().lock() {
+                t.remove(&token);
+            }
+        if p.is_cancelled() {
+            return Err(FfiError { kind: "cancelled", message: "téléchargement annulé".into(), extra: Value::Null });
+        }
+        res.with_context(|| format!("téléchargement de {path}")).map_err(|e| net_err(&c, e))?;
         Ok(json!({ "path": dest.to_string_lossy(), "bytes": p.done_bytes.load(Ordering::Relaxed) }))
     })())
 }
 
+/// Interrompt le téléchargement lancé avec ce `token` (sans effet s'il est fini).
+#[unsafe(no_mangle)]
+pub extern "C" fn ferrite_cancel(token: u64) {
+    if let Some(p) = transfers().lock().ok().and_then(|t| t.get(&token).cloned()) {
+        p.cancel();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ferrite_disconnect(handle: u64) {
-    if let Ok(mut map) = clients().lock() {
-        if let Some(c) = map.remove(&handle) {
+    if let Ok(mut map) = clients().lock()
+        && let Some(c) = map.remove(&handle) {
             c.close();
         }
-    }
 }
 
 /// # Safety

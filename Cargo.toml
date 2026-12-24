@@ -17,7 +17,6 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 ferrite-core = { path = "crates/ferrite-core" }
 ferrite-net = { path = "crates/ferrite-net" }
-ferrite-server = { path = "crates/ferrite-server" }
 
 anyhow = "1"
 thiserror = "2"
@@ -53,7 +52,9 @@ codegen-units = 16
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Pas de panic = "abort" : pour un serveur réseau, une panique doit tuer une
+# tâche, pas tout le processus. (Côté FFI, Rust ≥ 1.81 arrête de toute façon le
+# processus si une panique atteint une fonction extern "C".)
 strip = true
 
 # Dépendances optimisées même en debug : l'UI et le chiffrement restent fluides.

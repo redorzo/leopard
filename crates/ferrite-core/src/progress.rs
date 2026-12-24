@@ -82,10 +82,10 @@ impl Progress {
     }
 
     pub fn error(&self, e: impl Into<String>) {
-        if let Ok(mut v) = self.errors.lock() {
-            if v.len() < 10_000 {
-                v.push(e.into());
-            }
+        if let Ok(mut v) = self.errors.lock()
+            && v.len() < 10_000
+        {
+            v.push(e.into());
         }
     }
 

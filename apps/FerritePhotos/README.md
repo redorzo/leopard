@@ -41,7 +41,7 @@ cargo build --release -p ferrite-server
 
 Pour un accès depuis l'extérieur, redirige le port **UDP 7744** de ta box vers ce serveur. Seul QUIC est exposé : pas de SMB, pas de HTTP.
 
-Miniatures : sur macOS, le serveur utilise `sips` et `qlmanage` (déjà installés). Sur Linux, installe `ffmpeg`.
+Miniatures : sur macOS, le serveur utilise `sips` et `qlmanage` (déjà installés). Sur Linux, installe `ffmpeg`. Elles sont mises en cache dans le dossier du serveur, plafonné à 5 Go par défaut. Les plus anciennes sont supprimées au-delà : règle `thumb_cache_mb` dans `config.toml`.
 
 ## 2. Compiler l'app
 
@@ -83,6 +83,8 @@ La commande affiche un **QR code** et un lien `ferrite://…`. Ensuite :
 
 L'invitation sert une seule fois et expire au bout de 24 h. L'empreinte du serveur est incluse dans le lien : l'app la vérifie avant même de s'authentifier. Après cette première connexion, l'appareil est enregistré par sa clé, et l'app se reconnecte toute seule.
 
+Si un serveur est déjà configuré, l'app demande confirmation avant de suivre un lien `ferrite://` ouvert depuis une autre app. Une fois épinglée, l'empreinte d'un serveur n'est jamais remplacée par celle d'un lien.
+
 Révoquer un appareil perdu (effet immédiat, même sur une session ouverte) :
 
 ```bash
@@ -98,7 +100,7 @@ Révoquer un appareil perdu (effet immédiat, même sur une session ouverte) :
 | Message dans l'app | Cause | Que faire |
 |---|---|---|
 | « Nouveau serveur » + empreinte | lien sans empreinte | compare avec `ferrite-server fingerprint`, puis accepte |
-| « Alerte de sécurité » (empreinte attendue / reçue) | certificat différent : autre serveur, réinstallation, ou interception | ne continue pas tant que ce n'est pas expliqué |
+| « Alerte de sécurité » (empreinte attendue / reçue) | certificat différent : autre serveur, réinstallation, ou interception | ne continue pas tant que ce n'est pas expliqué. Après une réinstallation (une nouvelle invitation ne suffit pas) : « J'ai réinstallé le serveur… », compare l'empreinte reçue avec `ferrite-server fingerprint`, puis confirme |
 | « Accès refusé » + clé de l'appareil | appareil inconnu ou révoqué | nouvelle invitation, ou `ferrite-server user add maxime --key <clé> --share photos:ro` |
 | « Connexion impossible » depuis l'extérieur | port fermé | ouvre l'**UDP** 7744 (pas TCP) |
 

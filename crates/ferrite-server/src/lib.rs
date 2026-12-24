@@ -6,11 +6,14 @@
 //! journal d'audit, et un code 100 % Rust côté protocole.
 
 pub mod config;
+pub mod fsutil;
 pub mod guard;
 pub mod handlers;
+pub mod maintenance;
 pub mod media;
 pub mod server;
 pub mod users;
+pub mod wire;
 
 pub use config::{Config, ShareConfig};
 pub use server::{Running, start};

@@ -13,25 +13,9 @@ struct ExploreView: View {
     @Environment(AppModel.self) private var model
     @State private var filter = 0
 
-    private var list: [MediaItem] {
-        switch filter {
-        case 1: return model.sortedItems.filter { !$0.isVideo }
-        case 2: return model.sortedItems.filter(\.isVideo)
-        default: return model.sortedItems
-        }
-    }
-
-    private var sections: [(String, [MediaItem])] {
-        var out: [(String, [MediaItem])] = []
-        for it in list {
-            let key = Dates.monthYear.string(from: it.date).capitalized
-            if out.last?.0 == key { out[out.count - 1].1.append(it) } else { out.append((key, [it])) }
-        }
-        return out
-    }
-
     var body: some View {
-        let all = list
+        // Listes et mois précalculés par le modèle, hors du thread principal.
+        let list = model.explore(filter)
         ScrollView {
             AppHeader(title: "Explorer") { EmptyView() }
             Picker("Filtre", selection: $filter) {
@@ -43,16 +27,17 @@ struct ExploreView: View {
             .padding(.horizontal)
             .padding(.bottom, 8)
             LazyVGrid(columns: columns, spacing: 2, pinnedViews: [.sectionHeaders]) {
-                ForEach(sections, id: \.0) { title, items in
+                ForEach(list.sections) { section in
                     Section {
-                        ForEach(items) { item in
+                        ForEach(section.items) { item in
                             SquareThumb(item: item)
                                 .tappable(item.accessibilityName) {
-                                    model.present(.viewer(items: all, index: all.firstIndex(of: item) ?? 0))
+                                    let all = list.items
+                                    model.present(.viewer(items: all, index: all.firstIndex(where: { $0.id == item.id }) ?? 0))
                                 }
                         }
                     } header: {
-                        Text(title)
+                        Text(section.title)
                             .font(.headline)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12)
@@ -106,8 +91,8 @@ struct ProfileView: View {
                         Text(String(model.session?.user.prefix(1).uppercased() ?? "?"))
                             .font(.system(size: 38, weight: .bold)).foregroundStyle(.white)
                     }
-                    stat(model.photos.count, "photos")
-                    stat(model.videos.count, "vidéos")
+                    stat(model.photoCount, "photos")
+                    stat(model.videoCount, "vidéos")
                     stat(model.albums.count, "voyages")
                 }
                 VStack(alignment: .leading, spacing: 2) {
@@ -200,10 +185,12 @@ struct AlbumView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { model.dismissPresentation() } label: {
+                Button { model.dismiss(.album(album)) } label: {
                     Image(systemName: "chevron.left").font(.title3.weight(.semibold)).padding(8)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Retour")
+                .help("Retour")
                 VStack(alignment: .leading) {
                     Text(album.title).font(.headline)
                     Text([model.place(for: album), Dates.range(album.start, album.end)].compactMap { $0 }.joined(separator: " · "))
@@ -214,6 +201,8 @@ struct AlbumView: View {
                     Image(systemName: "play.circle").font(.title2)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Lire en story")
+                .help("Lire en story")
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)

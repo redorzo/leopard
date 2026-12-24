@@ -5,13 +5,15 @@
 //!   du fichier ne permet pas de les utiliser.
 //! - Le fichier est rechargé à chaud : `ferrite-server user remove …` révoque un
 //!   accès immédiatement, même pour une session déjà ouverte.
+//! - Toute modification (CLI ou serveur) se fait sous un verrou `flock` sur
+//!   `users.lock`, après relecture du disque, puis par écriture atomique.
 
 use anyhow::{Context, Result, bail};
-use ferrite_net::crypto::{b64, parse_public_key, public_key_to_string, random_bytes, sha256, write_private};
+use ferrite_net::crypto::{b64, parse_public_key, public_key_to_string, random_bytes, sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,21 +99,86 @@ fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn load_file(path: &Path) -> Result<UsersFile> {
-    if !path.exists() {
-        return Ok(UsersFile::default());
-    }
-    let text = std::fs::read_to_string(path)?;
-    toml::from_str(&text).with_context(|| format!("syntaxe de {}", path.display()))
+/// Verrou partagé par la CLI et le serveur : toute modification de
+/// `users.toml` se fait sous ce verrou, après relecture du disque.
+pub fn lock_path(users_path: &Path) -> PathBuf {
+    users_path.with_file_name("users.lock")
 }
 
-pub fn save_file(path: &Path, file: &UsersFile) -> Result<()> {
-    let text = format!(
+/// Identité d'une version du fichier : un changement d'inode (renommage
+/// atomique), de date ou de taille signale une modification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    size: u64,
+}
+
+impl FileSig {
+    fn of(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        FileSig { dev: md.dev(), ino: md.ino(), mtime: md.mtime(), mtime_ns: md.mtime_nsec(), size: md.size() }
+    }
+}
+
+fn stat_sig(path: &Path) -> Option<FileSig> {
+    std::fs::metadata(path).ok().map(|m| FileSig::of(&m))
+}
+
+/// Lit le fichier et la signature du descripteur lu (cohérents entre eux).
+fn load_with_sig(path: &Path) -> Result<(UsersFile, Option<FileSig>)> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((UsersFile::default(), None)),
+        Err(e) => return Err(e).with_context(|| format!("lecture de {}", path.display())),
+    };
+    let sig = FileSig::of(&f.metadata()?);
+    let mut text = String::new();
+    f.read_to_string(&mut text).with_context(|| format!("lecture de {}", path.display()))?;
+    let file = toml::from_str(&text).with_context(|| format!("syntaxe de {}", path.display()))?;
+    Ok((file, Some(sig)))
+}
+
+pub fn load_file(path: &Path) -> Result<UsersFile> {
+    load_with_sig(path).map(|(f, _)| f)
+}
+
+fn render(file: &UsersFile) -> Result<String> {
+    Ok(format!(
         "# Utilisateurs Ferrite — géré par `ferrite-server user …` et `ferrite-server invite …`.\n\
          # Modifiable à la main : rechargé automatiquement par le serveur.\n\n{}",
         toml::to_string_pretty(file)?
-    );
-    write_private(path, text.as_bytes())
+    ))
+}
+
+/// Écrit sans prendre le verrou (l'appelant le détient).
+fn write_unlocked(path: &Path, file: &UsersFile) -> Result<()> {
+    crate::fsutil::write_atomic(path, render(file)?.as_bytes()).with_context(|| format!("écriture de {}", path.display()))
+}
+
+/// Enregistre `file` (sous le verrou, écriture atomique). Préférez [`modify`],
+/// qui relit le disque sous le même verrou.
+pub fn save_file(path: &Path, file: &UsersFile) -> Result<()> {
+    let _lock = crate::fsutil::lock_file(&lock_path(path), LOCK_WAIT_CLI)?;
+    write_unlocked(path, file)
+}
+
+/// Attente maximale du verrou : courte côté serveur (une connexion attend),
+/// plus longue en ligne de commande.
+const LOCK_WAIT_SERVER: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_WAIT_CLI: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Lecture-modification-écriture sûre : verrou exclusif, relecture du disque,
+/// modification, écriture atomique. Rien n'est écrit si `f` échoue.
+pub fn modify<T>(path: &Path, f: impl FnOnce(&mut UsersFile) -> Result<T>) -> Result<T> {
+    let _lock = crate::fsutil::lock_file(&lock_path(path), LOCK_WAIT_CLI)?;
+    let mut file = load_file(path)?;
+    let out = f(&mut file)?;
+    write_unlocked(path, &file)?;
+    Ok(out)
 }
 
 /// Crée une invitation ; renvoie le jeton en clair (affiché une seule fois).
@@ -133,10 +200,10 @@ pub fn create_invite(file: &mut UsersFile, user: &str, shares: BTreeMap<String, 
 /// Ajoute (ou met à jour) une clé d'appareil pour un utilisateur.
 pub fn add_key(file: &mut UsersFile, user: &str, pk: &[u8; 32], device: &str, shares: &BTreeMap<String, Access>) -> Result<()> {
     let key_str = public_key_to_string(pk);
-    if let Some(owner) = file.users.iter().find(|u| u.keys.iter().any(|k| k.public_key == key_str)) {
-        if owner.name != user {
-            bail!("cette clé appartient déjà à l'utilisateur « {} »", owner.name);
-        }
+    if let Some(owner) = file.users.iter().find(|u| u.keys.iter().any(|k| k.public_key == key_str))
+        && owner.name != user
+    {
+        bail!("cette clé appartient déjà à l'utilisateur « {} »", owner.name);
     }
     let idx = match file.users.iter().position(|u| u.name == user) {
         Some(i) => i,
@@ -157,12 +224,11 @@ pub fn add_key(file: &mut UsersFile, user: &str, pk: &[u8; 32], device: &str, sh
 
 struct Loaded {
     file: UsersFile,
-    mtime: Option<SystemTime>,
     by_key: HashMap<[u8; 32], usize>,
 }
 
 impl Loaded {
-    fn new(file: UsersFile, mtime: Option<SystemTime>) -> Self {
+    fn new(file: UsersFile) -> Self {
         let mut by_key = HashMap::new();
         for (i, u) in file.users.iter().enumerate() {
             if u.disabled {
@@ -177,56 +243,87 @@ impl Loaded {
                 }
             }
         }
-        Loaded { file, mtime, by_key }
+        Loaded { file, by_key }
     }
+
+    fn view(&self, pk: &[u8; 32]) -> Option<UserView> {
+        let u = &self.file.users[*self.by_key.get(pk)?];
+        Some(UserView { name: u.name.clone(), shares: u.shares.clone() })
+    }
+}
+
+struct Snapshot {
+    loaded: Arc<Loaded>,
+    /// Signature de la dernière version vue sur disque, même si elle était
+    /// invalide : on ne la réanalyse pas (ni ne journalise) à chaque requête.
+    sig: Option<FileSig>,
 }
 
 /// Base d'utilisateurs partagée par toutes les connexions.
 pub struct UsersDb {
     path: PathBuf,
-    state: RwLock<Loaded>,
-    write_lock: Mutex<()>,
+    state: RwLock<Snapshot>,
 }
 
 impl UsersDb {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = load_file(path)?;
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        Ok(UsersDb { path: path.to_path_buf(), state: RwLock::new(Loaded::new(file, mtime)), write_lock: Mutex::new(()) })
+        let (file, sig) = load_with_sig(path)?;
+        Ok(UsersDb { path: path.to_path_buf(), state: RwLock::new(Snapshot { loaded: Arc::new(Loaded::new(file)), sig }) })
+    }
+
+    fn snapshot(&self) -> Option<Arc<Loaded>> {
+        self.state.read().ok().map(|s| s.loaded.clone())
     }
 
     /// Recharge le fichier s'il a été modifié (édition manuelle ou CLI).
     fn refresh(&self) {
-        let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if self.state.read().map(|s| s.mtime == mtime).unwrap_or(true) {
+        let sig = stat_sig(&self.path);
+        let Ok(seen) = self.state.read().map(|s| s.sig) else { return };
+        if seen == sig {
             return;
         }
-        match load_file(&self.path) {
-            Ok(file) => {
-                if let Ok(mut s) = self.state.write() {
-                    *s = Loaded::new(file, mtime);
+        // Analyse hors verrou : les autres connexions continuent de lire l'ancienne version.
+        match load_with_sig(&self.path) {
+            Ok((file, sig)) => {
+                let loaded = Arc::new(Loaded::new(file));
+                // Si une autre tâche a installé une version entre-temps (écriture
+                // du serveur), on ne la remplace pas par une lecture plus ancienne.
+                if let Ok(mut s) = self.state.write()
+                    && s.sig == seen
+                {
+                    *s = Snapshot { loaded, sig };
                     tracing::info!("users.toml rechargé");
                 }
             }
-            Err(e) => tracing::error!("users.toml invalide, ancienne version conservée : {e:#}"),
+            Err(e) => {
+                if let Ok(mut s) = self.state.write()
+                    && s.sig != sig
+                {
+                    s.sig = sig;
+                    tracing::error!("users.toml invalide, ancienne version conservée : {e:#}");
+                }
+            }
         }
     }
 
     pub fn lookup_key(&self, pk: &[u8; 32]) -> Option<UserView> {
         self.refresh();
-        let s = self.state.read().ok()?;
-        let idx = *s.by_key.get(pk)?;
-        let u = &s.file.users[idx];
-        Some(UserView { name: u.name.clone(), shares: u.shares.clone() })
+        self.snapshot()?.view(pk)
     }
 
-    /// Utilise une invitation : enregistre la clé de l'appareil et renvoie l'utilisateur.
+    /// Utilise une invitation : enregistre la clé de l'appareil et renvoie
+    /// l'utilisateur. Bloquant (verrou, `fsync`) : à appeler hors du runtime async.
     pub fn redeem_invite(&self, token: &str, pk: &[u8; 32], device: &str) -> Result<UserView, String> {
         const INVALID: &str = "invitation invalide, déjà utilisée ou expirée";
-        self.refresh();
-        let _guard = self.write_lock.lock().map_err(|_| "erreur interne".to_string())?;
+        let _lock = crate::fsutil::lock_file(&lock_path(&self.path), LOCK_WAIT_SERVER)
+            .map_err(|_| "serveur occupé, réessayez dans un instant".to_string())?;
+        // Sous le verrou, on relit toujours le disque : une invitation déjà
+        // consommée ou un utilisateur supprimé par la CLI ne peut pas revenir.
+        let (mut file, _) = load_with_sig(&self.path).map_err(|e| {
+            tracing::error!("users.toml illisible : {e:#}");
+            "erreur interne du serveur".to_string()
+        })?;
         let hash = hex(&sha256(token.as_bytes()));
-        let mut file = self.state.read().map_err(|_| "erreur interne")?.file.clone();
         let Some(pos) = file.invites.iter().position(|i| i.token_hash == hash) else {
             return Err(INVALID.into());
         };
@@ -242,17 +339,101 @@ impl UsersDb {
         } else {
             file.invites[pos].uses_left -= 1;
         }
-        self.persist(file).map_err(|e| format!("enregistrement impossible : {e}"))?;
+        let loaded = self.persist(file).map_err(|e| format!("enregistrement impossible : {e:#}"))?;
         tracing::info!(target: "audit", user = %inv.user, invite = %inv.id, %device, "invitation utilisée, appareil enregistré");
-        self.lookup_key(pk).ok_or_else(|| "utilisateur désactivé".to_string())
+        loaded.view(pk).ok_or_else(|| "utilisateur désactivé".to_string())
     }
 
-    fn persist(&self, file: UsersFile) -> Result<()> {
-        save_file(&self.path, &file)?;
-        let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+    /// Écrit le fichier (verrou déjà pris) et installe la nouvelle version.
+    fn persist(&self, file: UsersFile) -> Result<Arc<Loaded>> {
+        write_unlocked(&self.path, &file)?;
+        let loaded = Arc::new(Loaded::new(file));
         if let Ok(mut s) = self.state.write() {
-            *s = Loaded::new(file, mtime);
+            *s = Snapshot { loaded: loaded.clone(), sig: stat_sig(&self.path) };
         }
-        Ok(())
+        Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ferrite-users-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("users.toml")
+    }
+
+    fn all() -> BTreeMap<String, Access> {
+        BTreeMap::from([("*".to_string(), Access::Rw)])
+    }
+
+    #[test]
+    fn invites_cannot_be_resurrected_or_double_spent() {
+        let path = tmp("invite");
+        let token = modify(&path, |f| Ok(create_invite(f, "alice", all(), 3600, 1))).unwrap();
+        let db = Arc::new(UsersDb::open(&path).unwrap());
+        // Une seule utilisation, même avec des connexions simultanées.
+        let ok = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let (db, token) = (db.clone(), token.clone());
+                    s.spawn(move || db.redeem_invite(&token, &[i + 1; 32], "x").is_ok())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count()
+        });
+        assert_eq!(ok, 1);
+        // La CLI relit le disque sous le verrou : l'invitation consommée ne revient pas.
+        modify(&path, |f| add_key(f, "bob", &[42; 32], "", &all())).unwrap();
+        assert!(load_file(&path).unwrap().invites.is_empty());
+        assert!(db.redeem_invite(&token, &[9; 32], "x").is_err());
+        assert!(db.lookup_key(&[42; 32]).is_some(), "modification de la CLI vue par le serveur");
+    }
+
+    #[test]
+    fn redeem_rereads_the_disk_under_the_lock() {
+        let path = tmp("revoked");
+        let token = modify(&path, |f| Ok(create_invite(f, "alice", all(), 3600, 1))).unwrap();
+        let db = UsersDb::open(&path).unwrap();
+        // Révocation par la CLI sans que le serveur ait encore rechargé.
+        modify(&path, |f| {
+            f.invites.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.redeem_invite(&token, &[1; 32], "x").is_err());
+        // Suppression d'un utilisateur : jamais annulée par une écriture du serveur.
+        let t2 = modify(&path, |f| {
+            add_key(f, "carol", &[7; 32], "", &all())?;
+            Ok(create_invite(f, "dave", all(), 3600, 1))
+        })
+        .unwrap();
+        let _ = db.lookup_key(&[7; 32]); // le serveur voit carol
+        modify(&path, |f| {
+            f.users.retain(|u| u.name != "carol");
+            Ok(())
+        })
+        .unwrap();
+        db.redeem_invite(&t2, &[8; 32], "x").unwrap();
+        let f = load_file(&path).unwrap();
+        assert!(f.users.iter().all(|u| u.name != "carol"), "carol ne doit pas revenir");
+        assert!(db.lookup_key(&[7; 32]).is_none());
+    }
+
+    #[test]
+    fn invalid_file_keeps_old_version_and_is_parsed_once() {
+        let path = tmp("invalid");
+        modify(&path, |f| add_key(f, "alice", &[1; 32], "", &all())).unwrap();
+        let db = UsersDb::open(&path).unwrap();
+        std::fs::write(&path, "pas du [toml").unwrap();
+        assert!(db.lookup_key(&[1; 32]).is_some(), "ancienne version conservée");
+        let sig = db.state.read().unwrap().sig;
+        assert_eq!(sig, stat_sig(&path), "version invalide mémorisée : pas de nouvelle analyse");
+        // Le serveur n'écrase pas un fichier invalide en cours d'édition.
+        assert!(db.redeem_invite("x", &[2; 32], "x").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pas du [toml");
     }
 }

@@ -1,28 +1,50 @@
 //! Traitement des requêtes. Chaque requête arrive sur son propre flux QUIC.
 //!
 //! Sécurité, à chaque requête :
-//! 1. la clé de la session est revérifiée (révocation instantanée) ;
+//! 1. la clé de la session est revérifiée (révocation instantanée), et de
+//!    nouveau en cours de lecture et juste avant la publication d'un envoi ;
 //! 2. le droit sur le partage est contrôlé (lecture / écriture) ;
-//! 3. le chemin est assaini (`..`, NUL, longueur) ;
+//! 3. le chemin est assaini (`..`, NUL, longueur, noms réservés) ;
 //! 4. tout accès disque passe par le bac à sable `cap-std` du partage : même un
 //!    lien symbolique malveillant ne peut pas sortir du dossier partagé.
+//!
+//! Robustesse : chaque lecture ou écriture réseau doit progresser en moins de
+//! [`wire::IDLE`], les opérations lourdes sont plafonnées pour tout le serveur
+//! (réponse `Busy` au-delà) et les listes sont découpées en trames bornées.
 
+use crate::fsutil;
 use crate::media::{self, MediaCache, media_kind, read_meta};
 use crate::server::{Session, Share, State};
 use crate::users::{Access, UserView};
-use cap_std::fs::{Dir, OpenOptions};
+use crate::wire;
+use cap_std::fs::{Dir, MetadataExt as _, OpenOptions};
 use ferrite_core::entry::{system_time_to_unix, unix_to_system_time};
-use ferrite_core::{Entry, EntryKind, PART_SUFFIX};
+use ferrite_core::{Entry, EntryKind};
+use ferrite_net::client::part_path;
 use ferrite_net::paths::{self, PathError};
 use ferrite_net::pipe::{self, ReadItem};
-use ferrite_net::proto::{self, ErrorCode, LIST_BATCH, MediaItem, Msg, WriteMode, kind};
-use rayon::prelude::*;
-use std::os::unix::fs::MetadataExt;
+use ferrite_net::proto::{self, ErrorCode, LIST_BATCH, MAX_FRAME, MediaItem, Msg, WriteMode, kind};
 use quinn::{RecvStream, SendStream, VarInt};
+use rayon::prelude::*;
+use std::collections::HashSet;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::SemaphorePermit;
 use tracing::info;
+
+/// Opérations lourdes simultanées (lecture, écriture, parcours, médias,
+/// suppressions) pour tout le serveur. Chacune occupe un thread du pool
+/// bloquant de tokio (512 par défaut) : on en garde la moitié pour le reste.
+pub const MAX_HEAVY_OPS: usize = 256;
+/// Budget estimé d'une trame de liste (bien en dessous de `MAX_FRAME`).
+pub const LIST_BUDGET: usize = 1024 * 1024;
+/// Estimation du coût d'une entrée hors nom (type, taille, dates, options).
+const ENTRY_OVERHEAD: usize = 40;
+const MEDIA_OVERHEAD: usize = 64;
+/// Pendant une lecture, la clé est revérifiée toutes les N trames (≈ 64 Mio).
+const REVOKE_CHECK_FRAMES: u32 = 64;
 
 /// Erreur renvoyée au client (sans jamais divulguer de chemin absolu du serveur).
 #[derive(Debug)]
@@ -77,18 +99,22 @@ impl From<tokio::task::JoinError> for HErr {
 pub async fn handle_stream(mut send: SendStream, mut recv: RecvStream, session: Arc<Session>, state: Arc<State>) {
     // Révocation instantanée : la clé doit toujours être autorisée.
     let Some(user) = state.users.lookup_key(&session.key) else {
-        info!(target: "audit", user = %session.user, ip = %session.ip, "accès révoqué : déconnexion");
-        session.conn.close(VarInt::from_u32(2), b"acces revoque");
+        revoke(&session);
         return;
     };
-    let req = match proto::read_msg(&mut recv).await {
+    let req = match wire::read_msg(&mut recv, wire::MAX_REQUEST).await {
         Ok(m) => m,
         Err(_) => return,
     };
     if let Err(e) = dispatch(req, &mut send, &mut recv, &user, &session, &state).await {
-        let _ = proto::write_msg(&mut send, &Msg::error(e.code, e.message)).await;
+        let _ = wire::write_msg(&mut send, &Msg::error(e.code, e.message)).await;
     }
     let _ = send.finish();
+}
+
+fn revoke(session: &Session) {
+    info!(target: "audit", user = %session.user, ip = %session.ip, "accès révoqué : déconnexion");
+    session.conn.close(VarInt::from_u32(2), b"acces revoque");
 }
 
 fn share<'a>(state: &'a State, user: &UserView, name: &str, write: bool) -> HResult<&'a Share> {
@@ -106,12 +132,69 @@ fn share<'a>(state: &'a State, user: &UserView, name: &str, write: bool) -> HRes
     Ok(share)
 }
 
+/// Revérifie, en cours d'opération, que la clé est toujours autorisée et
+/// garde son droit sur le partage. Clé révoquée : la connexion est coupée.
+fn still_allowed(state: &State, session: &Session, share_name: &str, write: bool) -> HResult<()> {
+    let Some(user) = state.users.lookup_key(&session.key) else {
+        revoke(session);
+        return Err(herr(ErrorCode::PermissionDenied, "accès révoqué"));
+    };
+    share(state, &user, share_name, write).map(|_| ())
+}
+
+/// Place d'opération lourde, ou `Busy` si le serveur est saturé.
+fn heavy(state: &State) -> HResult<SemaphorePermit<'_>> {
+    state.heavy.try_acquire().map_err(|_| herr(ErrorCode::Busy, "serveur occupé, réessayez dans un instant"))
+}
+
 fn audit(session: &Session, op: &str, share: &str, path: &str) {
     info!(target: "audit", user = %session.user, ip = %session.ip, op, share, path, "requête");
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> HResult<T> + Send + 'static) -> HResult<T> {
     tokio::task::spawn_blocking(f).await?
+}
+
+/// Regroupe des éléments en trames dont la taille estimée reste sous
+/// [`LIST_BUDGET`] (et au plus [`LIST_BATCH`] éléments, pour un affichage
+/// progressif côté client).
+struct Batcher<T> {
+    items: Vec<T>,
+    bytes: usize,
+    budget: usize,
+    estimate: fn(&T) -> usize,
+}
+
+impl<T> Batcher<T> {
+    fn new(budget: usize, estimate: fn(&T) -> usize) -> Self {
+        Batcher { items: Vec::new(), bytes: 0, budget, estimate }
+    }
+
+    /// Ajoute un élément ; renvoie le lot précédent s'il est plein.
+    fn push(&mut self, item: T) -> Option<Vec<T>> {
+        let n = (self.estimate)(&item);
+        let full = !self.items.is_empty() && (self.bytes + n > self.budget || self.items.len() >= LIST_BATCH);
+        let out = full.then(|| {
+            self.bytes = 0;
+            std::mem::take(&mut self.items)
+        });
+        self.bytes += n;
+        self.items.push(item);
+        out
+    }
+
+    fn take(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.items)
+    }
+}
+
+fn entry_cost(e: &Entry) -> usize {
+    e.name.len() + ENTRY_OVERHEAD
+}
+
+fn media_cost(m: &MediaItem) -> usize {
+    m.path.len() + MEDIA_OVERHEAD
 }
 
 async fn dispatch(
@@ -124,7 +207,7 @@ async fn dispatch(
 ) -> HResult<()> {
     match req {
         Msg::Shares => {
-            proto::write_msg(send, &Msg::ShareList(state.visible_shares(user))).await?;
+            wire::write_msg(send, &Msg::ShareList(state.visible_shares(user))).await?;
         }
         Msg::List { share: s, path } => {
             let sh = share(state, user, &s, false)?;
@@ -137,19 +220,20 @@ async fn dispatch(
             let sh = share(state, user, &s, false)?;
             audit(session, "walk", &s, &path);
             let rel = paths::sanitize(&path)?;
+            let _permit = heavy(state)?;
             let dir = sh.dir.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Entry>>(4);
             let walker = tokio::task::spawn_blocking(move || walk(&dir, &rel, &tx));
-            let mut batch = Vec::new();
+            let mut batch = Batcher::new(LIST_BUDGET, entry_cost);
             while let Some(chunk) = rx.recv().await {
-                batch.extend(chunk);
-                if batch.len() >= LIST_BATCH {
-                    let out: Vec<Entry> = batch.drain(..).collect();
-                    proto::write_msg(send, &Msg::Entries { entries: out, done: false }).await?;
+                for e in chunk {
+                    if let Some(out) = batch.push(e) {
+                        wire::write_msg(send, &Msg::Entries { entries: out, done: false }).await?;
+                    }
                 }
             }
             walker.await??;
-            proto::write_msg(send, &Msg::Entries { entries: batch, done: true }).await?;
+            wire::write_msg(send, &Msg::Entries { entries: batch.take(), done: true }).await?;
         }
         Msg::Stat { share: s, path } => {
             let sh = share(state, user, &s, false)?;
@@ -160,12 +244,13 @@ async fn dispatch(
                 Ok(entry_from_cap(display_name(&rel), &md))
             })
             .await?;
-            proto::write_msg(send, &Msg::StatResult(entry)).await?;
+            wire::write_msg(send, &Msg::StatResult(entry)).await?;
         }
         Msg::Read { share: s, path, offset, compress } => {
             let sh = share(state, user, &s, false)?;
             audit(session, "read", &s, &path);
             let rel = paths::sanitize(&path)?;
+            let _permit = heavy(state)?;
             let dir = sh.dir.clone();
             let (file, size, mtime) = blocking(move || {
                 let f = dir.open(&rel)?;
@@ -178,13 +263,22 @@ async fn dispatch(
             })
             .await?;
             let offset = if offset > size { 0 } else { offset };
-            proto::write_msg(send, &Msg::ReadStart { size, mtime, offset }).await?;
+            wire::write_msg(send, &Msg::ReadStart { size, mtime, offset }).await?;
+            // Si le client cesse de lire, l'écriture expire : `rx` est abandonné
+            // et le thread de lecture s'arrête de lui-même.
             let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
+            let mut frames = 0u32;
             while let Some(item) = rx.recv().await {
                 match item? {
-                    ReadItem::Chunk { kind, data, .. } => proto::write_frame(send, kind, &data).await?,
+                    ReadItem::Chunk { kind, data, .. } => {
+                        wire::write_frame(send, kind, &data).await?;
+                        frames += 1;
+                        if frames.is_multiple_of(REVOKE_CHECK_FRAMES) {
+                            still_allowed(state, session, &s, false)?;
+                        }
+                    }
                     ReadItem::End { hash, bytes } => {
-                        proto::write_msg(send, &Msg::ReadDone { hash, bytes }).await?;
+                        wire::write_msg(send, &Msg::ReadDone { hash, bytes }).await?;
                         break;
                     }
                 }
@@ -194,7 +288,9 @@ async fn dispatch(
             let sh = share(state, user, &s, true)?;
             audit(session, "write", &s, &path);
             let rel = paths::sanitize_target(&path)?;
-            handle_write(sh, rel, size, mtime, resume, mode, state.cfg.fsync, send, recv).await?;
+            let _permit = heavy(state)?;
+            let req = WriteReq { rel, size, mtime, resume, mode };
+            handle_write(state, session, sh, &s, req, send, recv).await?;
         }
         Msg::Mkdir { share: s, path } => {
             let sh = share(state, user, &s, true)?;
@@ -202,12 +298,13 @@ async fn dispatch(
             let rel = paths::sanitize_target(&path)?;
             let dir = sh.dir.clone();
             blocking(move || Ok(dir.create_dir_all(&rel)?)).await?;
-            proto::write_msg(send, &Msg::Ok).await?;
+            wire::write_msg(send, &Msg::Ok).await?;
         }
         Msg::Remove { share: s, path } => {
             let sh = share(state, user, &s, true)?;
             audit(session, "remove", &s, &path);
             let rel = paths::sanitize_target(&path)?;
+            let _permit = heavy(state)?;
             let dir = sh.dir.clone();
             blocking(move || {
                 let md = dir.symlink_metadata(&rel)?;
@@ -215,7 +312,7 @@ async fn dispatch(
                 Ok(())
             })
             .await?;
-            proto::write_msg(send, &Msg::Ok).await?;
+            wire::write_msg(send, &Msg::Ok).await?;
         }
         Msg::Rename { share: s, from, to } => {
             let sh = share(state, user, &s, true)?;
@@ -223,33 +320,27 @@ async fn dispatch(
             let from = paths::sanitize_target(&from)?;
             let to = paths::sanitize_target(&to)?;
             let dir = sh.dir.clone();
-            blocking(move || {
-                if dir.symlink_metadata(&to).is_ok() {
-                    return Err(herr(ErrorCode::AlreadyExists, "la destination existe déjà"));
-                }
-                dir.rename(&from, &dir, &to)?;
-                Ok(())
-            })
-            .await?;
-            proto::write_msg(send, &Msg::Ok).await?;
+            blocking(move || rename_entry(&dir, &from, &to)).await?;
+            wire::write_msg(send, &Msg::Ok).await?;
         }
         Msg::Media { share: s, path } => {
             let sh = share(state, user, &s, false)?;
             audit(session, "media", &s, &path);
             let rel = paths::sanitize(&path)?;
+            let _permit = heavy(state)?;
             let (dir, cache, name) = (sh.dir.clone(), state.media.clone(), s.clone());
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<MediaItem>>(4);
             let walker = tokio::task::spawn_blocking(move || media_walk(&dir, &rel, &name, &cache, &tx));
-            let mut batch = Vec::new();
+            let mut batch = Batcher::new(LIST_BUDGET, media_cost);
             while let Some(chunk) = rx.recv().await {
-                batch.extend(chunk);
-                if batch.len() >= LIST_BATCH {
-                    let out: Vec<MediaItem> = batch.drain(..).collect();
-                    proto::write_msg(send, &Msg::MediaEntries { items: out, done: false }).await?;
+                for it in chunk {
+                    if let Some(out) = batch.push(it) {
+                        wire::write_msg(send, &Msg::MediaEntries { items: out, done: false }).await?;
+                    }
                 }
             }
             walker.await??;
-            proto::write_msg(send, &Msg::MediaEntries { items: batch, done: true }).await?;
+            wire::write_msg(send, &Msg::MediaEntries { items: batch.take(), done: true }).await?;
             let cache = state.media.clone();
             tokio::task::spawn_blocking(move || cache.save());
         }
@@ -257,56 +348,67 @@ async fn dispatch(
             let sh = share(state, user, &s, false)?;
             let rel = paths::sanitize_target(&path)?;
             let kind = media_kind(&path).ok_or_else(|| herr(ErrorCode::Unsupported, "ni photo ni vidéo"))?;
-            let bytes = thumbnail(sh, &s, rel, kind, max.clamp(64, 2048), state).await?;
-            proto::write_msg(send, &Msg::ThumbData { mime: "image/jpeg".into(), len: bytes.len() as u64 }).await?;
-            proto::write_frame(send, kind::RAW, &bytes).await?;
+            // Pas de place « lourde » ici : l'attente est asynchrone et les
+            // générations sont déjà plafonnées par `thumbs.sem`.
+            // Tailles normalisées : le cache ne peut pas grossir à coups de variantes.
+            let bytes = thumbnail(sh, &s, rel, kind, media::round_thumb_size(max), state).await?;
+            wire::write_msg(send, &Msg::ThumbData { mime: "image/jpeg".into(), len: bytes.len() as u64 }).await?;
+            wire::write_frame(send, kind::RAW, &bytes).await?;
         }
         _ => return Err(herr(ErrorCode::BadRequest, "requête inattendue")),
     }
     Ok(())
 }
 
+/// Lit une miniature du cache ; rafraîchit sa date au plus une fois par jour
+/// pour que la purge supprime d'abord les moins demandées.
+async fn read_cached(path: &Path) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let old = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(86_400));
+        if old && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    });
+    Some(bytes)
+}
+
 /// Miniature servie depuis le cache, ou générée une fois pour toutes.
 async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::MediaKind, max: u32, state: &State) -> HResult<Vec<u8>> {
-    // Ouverture dans le bac à sable : identité (dev, inode) du vrai fichier.
+    // Ouverture dans le bac à sable : c'est ce descripteur, et lui seul, que
+    // verront les outils externes (jamais un chemin du partage).
     let dir = sh.dir.clone();
     let rel2 = rel.clone();
-    let (dev, ino, size, mtime) = blocking(move || {
+    let (file, dev, ino, size, mtime) = blocking(move || {
         let f = dir.open(&rel2)?.into_std();
         let md = f.metadata()?;
-        if md.is_dir() {
-            return Err(herr(ErrorCode::BadRequest, "c'est un dossier"));
+        if !md.is_file() {
+            return Err(herr(ErrorCode::BadRequest, "pas un fichier"));
         }
-        Ok((md.dev(), md.ino(), md.len(), md.mtime()))
+        Ok((f, md.dev(), md.ino(), md.len(), md.mtime()))
     })
     .await?;
-    let key = blake3::hash(format!("{share_name}\0{}\0{size}\0{mtime}\0{max}", rel.display()).as_bytes()).to_hex().to_string();
+    let key = blake3::hash(format!("{share_name}\0{}\0{dev}\0{ino}\0{size}\0{mtime}\0{max}", rel.display()).as_bytes())
+        .to_hex()
+        .to_string();
     let cached = state.thumbs.cache_path(&key);
-    if let Ok(b) = tokio::fs::read(&cached).await {
+    if let Some(b) = read_cached(&cached).await {
         return Ok(b);
     }
     let _permit = state.thumbs.sem.acquire().await.map_err(|_| herr(ErrorCode::Busy, "occupé"))?;
-    if let Ok(b) = tokio::fs::read(&cached).await {
+    if let Some(b) = read_cached(&cached).await {
         return Ok(b); // générée entre-temps par une autre requête
     }
-    // L'outil externe a besoin d'un chemin : on le résout puis on vérifie qu'il
-    // est bien dans le partage ET qu'il désigne exactement le fichier ouvert
-    // dans le bac à sable (même périphérique, même inode).
-    let root = sh.path.clone();
-    let real = blocking(move || {
-        let root = std::fs::canonicalize(&root)?;
-        let real = std::fs::canonicalize(root.join(&rel))?;
-        let md = std::fs::metadata(&real)?;
-        if !real.starts_with(&root) || md.dev() != dev || md.ino() != ino {
-            return Err(herr(ErrorCode::PermissionDenied, "accès refusé"));
-        }
-        Ok(real)
-    })
-    .await?;
     let parent = cached.parent().map(Path::to_path_buf).unwrap_or_default();
     tokio::fs::create_dir_all(&parent).await?;
     let tmp = parent.join(format!("{key}.{}.part.jpg", ferrite_net::crypto::b64(&ferrite_net::crypto::random_bytes::<6>())));
-    let res = media::generate(&real, kind, max, &tmp).await;
+    let ext = rel.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let res = media::generate(file, &ext, kind, max, &tmp, &state.thumbs.work_dir()).await;
     if let Err(e) = res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(herr(ErrorCode::Unsupported, format!("miniature impossible : {e:#}")));
@@ -322,10 +424,14 @@ async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::Medi
 
 fn norm(p: &Path) -> String {
     let s = p.to_string_lossy();
+    if s == "." {
+        return String::new();
+    }
     s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
-/// Parcours récursif des médias, métadonnées lues en parallèle et mises en cache.
+/// Parcours récursif des médias, métadonnées lues en parallèle et mises en
+/// cache. Un parcours mené à son terme retire de l'index les fichiers disparus.
 fn media_walk(
     dir: &Dir,
     root: &Path,
@@ -333,6 +439,7 @@ fn media_walk(
     cache: &MediaCache,
     tx: &tokio::sync::mpsc::Sender<Vec<MediaItem>>,
 ) -> HResult<()> {
+    let mut seen: HashSet<String> = HashSet::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((abs, prefix)) = stack.pop() {
         let entries = match list_rel(dir, &abs) {
@@ -351,7 +458,8 @@ fn media_walk(
                 EntryKind::Dir => stack.push((abs.join(&e.name), rel_name)),
                 EntryKind::File => {
                     if let Some(k) = media_kind(&e.name) {
-                        todo.push((abs.join(&e.name), rel_name, k, e.size, e.mtime));
+                        let file = abs.join(&e.name);
+                        todo.push((MediaCache::key(share, &norm(&file)), file, rel_name, k, e.size, e.mtime));
                     }
                 }
                 _ => {}
@@ -359,66 +467,155 @@ fn media_walk(
         }
         let items: Vec<MediaItem> = todo
             .par_iter()
-            .map(|(file, rel_name, k, size, mtime)| {
-                let key = MediaCache::key(share, &norm(file));
-                let meta = cache.get(&key, *size, *mtime).unwrap_or_else(|| {
+            .map(|(key, file, rel_name, k, size, mtime)| {
+                let meta = cache.get(key, *size, *mtime).unwrap_or_else(|| {
                     let m = dir.open(file).map(|f| read_meta(f.into_std(), *k)).unwrap_or_default();
-                    cache.put(key, *size, *mtime, m.clone());
+                    cache.put(key.clone(), *size, *mtime, m.clone());
                     m
                 });
                 meta.into_item(rel_name.clone(), *k, *size, *mtime)
             })
             .collect();
+        seen.extend(todo.into_iter().map(|t| t.0));
         if !items.is_empty() && tx.blocking_send(items).is_err() {
-            return Ok(());
+            return Ok(()); // client parti : parcours incomplet, rien n'est retiré
         }
     }
+    cache.prune(share, &norm(root), &seen);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_write(
-    sh: &Share,
+struct WriteReq {
     rel: PathBuf,
     size: u64,
     mtime: Option<i64>,
     resume: bool,
     mode: WriteMode,
-    fsync: bool,
+}
+
+/// Sépare un chemin assaini en (dossier parent, nom d'un seul composant).
+fn split(rel: &Path) -> HResult<(PathBuf, PathBuf)> {
+    let name = rel.file_name().ok_or_else(|| herr(ErrorCode::InvalidPath, "chemin invalide"))?;
+    let parent = rel.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    Ok((parent, PathBuf::from(name)))
+}
+
+/// Ouvre (ou crée) le fichier partiel et le verrouille. Deux envois vers le
+/// même chemin ne peuvent jamais écrire dans le même fichier : le second
+/// reçoit `Busy`. Renvoie le fichier et la position de reprise.
+fn open_part(pdir: &Dir, part: &Path, resume: bool, size: u64) -> HResult<(std::fs::File, u64)> {
+    let busy = || herr(ErrorCode::Busy, "envoi déjà en cours vers ce fichier");
+    for _ in 0..8 {
+        // Un partiel qui n'est pas un fichier ordinaire à lien unique (lien
+        // symbolique, lien physique laissé par une publication interrompue…)
+        // n'est jamais réutilisé : écrire dedans modifierait un autre fichier.
+        match pdir.symlink_metadata(part) {
+            Ok(md) if md.is_dir() => return Err(herr(ErrorCode::AlreadyExists, "un dossier porte le nom du fichier partiel")),
+            Ok(md) if !md.is_file() || md.nlink() != 1 => match pdir.remove_file(part) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            },
+            _ => {}
+        }
+        let f = match pdir.open_with(part, OpenOptions::new().read(true).write(true).create(true)) {
+            Ok(f) => f.into_std(),
+            // Sous macOS, `O_CREAT` peut répondre ENOENT si un autre envoi
+            // publie (renomme) ce partiel au même instant : on recommence.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !fsutil::try_lock_exclusive(&f)? {
+            return Err(busy());
+        }
+        // Le nom doit toujours désigner le fichier verrouillé : sinon il a été
+        // publié (ou remplacé) entre l'ouverture et le verrou, on recommence.
+        let md = f.metadata()?;
+        let same = pdir.symlink_metadata(part).is_ok_and(|cur| cur.is_file() && cur.dev() == md.dev() && cur.ino() == md.ino());
+        if same && md.nlink() == 1 {
+            let existing = md.len();
+            let offset = if resume && existing <= size { existing } else { 0 };
+            f.set_len(offset)?;
+            return Ok((f, offset));
+        }
+    }
+    Err(busy())
+}
+
+/// Publie le partiel sous son nom définitif (verrou toujours détenu).
+fn publish(pdir: &Dir, part: &Path, name: &Path, mode: WriteMode) -> HResult<()> {
+    let exists = |pdir: &Dir| {
+        let _ = pdir.remove_file(part);
+        herr(ErrorCode::AlreadyExists, "le fichier existe déjà")
+    };
+    if mode == WriteMode::Replace {
+        pdir.rename(part, pdir, name)?;
+        return Ok(());
+    }
+    // CreateNew : jamais d'écrasement, de façon atomique.
+    match fsutil::rename_noreplace(pdir, part, pdir, name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(exists(pdir)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => match pdir.hard_link(part, pdir, name) {
+            // Lien physique : échoue lui aussi atomiquement si la cible existe.
+            Ok(()) => {
+                let _ = pdir.remove_file(part);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(exists(pdir)),
+            Err(_) => {
+                // Ni renommage exclusif ni lien physique (FAT, certains partages
+                // réseau) : vérification puis renommage, au mieux.
+                if pdir.symlink_metadata(name).is_ok() {
+                    return Err(exists(pdir));
+                }
+                pdir.rename(part, pdir, name)?;
+                Ok(())
+            }
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn handle_write(
+    state: &State,
+    session: &Session,
+    sh: &Share,
+    share_name: &str,
+    req: WriteReq,
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> HResult<()> {
-    let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let part = rel.with_file_name(format!(".{name}{PART_SUFFIX}"));
+    let WriteReq { rel, size, mtime, resume, mode } = req;
+    let (parent, name) = split(&rel)?;
+    // Même règle de nommage que le client (nom court par condensé si trop long).
+    let part = part_path(&name);
     let dir = sh.dir.clone();
-    let (rel2, part2) = (rel.clone(), part.clone());
-    let (file, offset) = blocking(move || {
-        match dir.symlink_metadata(&rel2) {
+    let (name2, part2) = (name.clone(), part.clone());
+    // Toutes les opérations passent par le dossier parent ouvert une seule fois,
+    // avec des noms d'un seul composant.
+    let (pdir, file, offset) = blocking(move || {
+        let pdir = dir.open_dir(&parent)?;
+        match pdir.symlink_metadata(&name2) {
             Ok(md) if md.is_dir() => return Err(herr(ErrorCode::AlreadyExists, "un dossier porte ce nom")),
             Ok(_) if mode == WriteMode::CreateNew => return Err(herr(ErrorCode::AlreadyExists, "le fichier existe déjà")),
             _ => {}
         }
-        let f = dir.open_with(&part2, OpenOptions::new().read(true).write(true).create(true))?;
-        let existing = f.metadata()?.len();
-        let offset = if resume && existing <= size { existing } else { 0 };
-        f.set_len(offset)?;
-        Ok((f.into_std(), offset))
+        let (f, offset) = open_part(&pdir, &part2, resume, size)?;
+        Ok((pdir, f, offset))
     })
     .await?;
-    proto::write_msg(send, &Msg::WriteReady { offset }).await?;
+    wire::write_msg(send, &Msg::WriteReady { offset }).await?;
 
     let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), None);
     let mut buf = Vec::new();
     let done = loop {
-        match proto::read_frame(recv, &mut buf).await {
-            Ok(Some((kind::MSG, len))) => match proto::decode(&buf[..len]) {
+        match wire::read_frame(recv, &mut buf, MAX_FRAME).await {
+            Ok(Some(kind::MSG)) => match proto::decode(&buf) {
                 Ok(Msg::WriteDone { hash, bytes }) => break Ok((hash, bytes)),
                 _ => break Err(herr(ErrorCode::BadRequest, "WriteDone attendu")),
             },
-            Ok(Some((k, len))) => {
-                let mut data = std::mem::take(&mut buf);
-                data.truncate(len);
-                if tx.send((k, data)).await.is_err() {
+            Ok(Some(k)) => {
+                if tx.send((k, std::mem::take(&mut buf))).await.is_err() {
                     break Err(herr(ErrorCode::Io, "écriture interrompue"));
                 }
             }
@@ -435,10 +632,20 @@ async fn handle_write(
         (Ok(_), Err(we)) => return Err(we.into()),
         (Ok(v), Ok(w)) => (v, w),
     };
-    let dir = sh.dir.clone();
+    // Révocation tardive : un envoi commencé avant `user remove` n'est pas publié.
+    if let Err(e) = still_allowed(state, session, share_name, true) {
+        let _ = blocking(move || {
+            let _ = pdir.remove_file(&part);
+            drop(w.file);
+            Ok(())
+        })
+        .await;
+        return Err(e);
+    }
+    let fsync = state.cfg.fsync;
     blocking(move || {
         if w.hash != expected.0 || w.bytes != expected.1 || offset + w.bytes != size {
-            let _ = dir.remove_file(&part);
+            let _ = pdir.remove_file(&part);
             return Err(herr(ErrorCode::Integrity, "somme de contrôle BLAKE3 invalide : fichier rejeté"));
         }
         if fsync {
@@ -447,32 +654,70 @@ async fn handle_write(
         if let Some(m) = mtime {
             let _ = w.file.set_modified(unix_to_system_time(m));
         }
+        // Le verrou (porté par `w.file`) reste détenu pendant la publication.
+        publish(&pdir, &part, &name, mode)?;
         drop(w.file);
-        if mode == WriteMode::CreateNew && dir.symlink_metadata(&rel).is_ok() {
-            let _ = dir.remove_file(&part);
-            return Err(herr(ErrorCode::AlreadyExists, "le fichier existe déjà"));
+        if fsync {
+            // Rend le renommage lui-même durable. Le fichier est déjà publié :
+            // un échec ici est journalisé, pas renvoyé (le client réessaierait).
+            if let Err(e) = pdir.try_clone().and_then(|d| d.into_std_file().sync_all()) {
+                tracing::warn!("fsync du dossier impossible après publication : {e}");
+            }
         }
-        dir.rename(&part, &dir, &rel)?;
         Ok(())
     })
     .await?;
-    proto::write_msg(send, &Msg::Ok).await?;
+    wire::write_msg(send, &Msg::Ok).await?;
     Ok(())
 }
 
+/// Même entrée de répertoire sous deux noms (changement de casse sur un
+/// volume insensible à la casse) : même inode, et pas deux liens physiques
+/// distincts (pour lesquels `rename` ne ferait rien, sans erreur).
+fn same_entry(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino() && (a.is_dir() || a.nlink() == 1)
+}
+
+/// Renomme sans jamais écraser une destination existante, de façon atomique
+/// (`renameatx_np(RENAME_EXCL)` / `renameat2(RENAME_NOREPLACE)`) sur les
+/// dossiers parents ouverts dans le bac à sable.
+fn rename_entry(dir: &Dir, from: &Path, to: &Path) -> HResult<()> {
+    let (fp, fname) = split(from)?;
+    let (tp, tname) = split(to)?;
+    let fdir = dir.open_dir(&fp)?;
+    let tdir = dir.open_dir(&tp)?;
+    let src = fdir.symlink_metadata(&fname)?;
+    let taken = || herr(ErrorCode::AlreadyExists, "la destination existe déjà");
+    match fsutil::rename_noreplace(&fdir, &fname, &tdir, &tname) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if tdir.symlink_metadata(&tname).is_ok_and(|dst| same_entry(&src, &dst)) {
+                fsutil::rename_at(&fdir, &fname, &tdir, &tname)?;
+                return Ok(());
+            }
+            Err(taken())
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            // Système de fichiers sans renommage exclusif : vérification puis
+            // renommage (non atomique, mais le seul possible ici).
+            if tdir.symlink_metadata(&tname).is_ok_and(|dst| !same_entry(&src, &dst)) {
+                return Err(taken());
+            }
+            fsutil::rename_at(&fdir, &fname, &tdir, &tname)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn send_entries(send: &mut SendStream, entries: Vec<Entry>) -> HResult<()> {
-    if entries.is_empty() {
-        proto::write_msg(send, &Msg::Entries { entries, done: true }).await?;
-        return Ok(());
+    let mut batch = Batcher::new(LIST_BUDGET, entry_cost);
+    for e in entries {
+        if let Some(out) = batch.push(e) {
+            wire::write_msg(send, &Msg::Entries { entries: out, done: false }).await?;
+        }
     }
-    let n = entries.len();
-    let mut it = entries.into_iter().peekable();
-    let mut sent = 0;
-    while it.peek().is_some() {
-        let chunk: Vec<Entry> = it.by_ref().take(LIST_BATCH).collect();
-        sent += chunk.len();
-        proto::write_msg(send, &Msg::Entries { entries: chunk, done: sent == n }).await?;
-    }
+    wire::write_msg(send, &Msg::Entries { entries: batch.take(), done: true }).await?;
     Ok(())
 }
 
@@ -517,7 +762,7 @@ fn list_rel(dir: &Dir, rel: &Path) -> io::Result<Vec<Entry>> {
     };
     #[cfg(not(target_os = "macos"))]
     let mut entries = list_cap(&sub)?;
-    entries.retain(|e| !e.name.ends_with(PART_SUFFIX));
+    entries.retain(|e| !paths::is_part_name(&e.name));
     Ok(entries)
 }
 
@@ -533,7 +778,7 @@ fn list_cap(dir: &Dir) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-/// Parcours récursif (sans suivre les liens), envoyé par lots.
+/// Parcours récursif (sans suivre les liens), envoyé par dossier.
 fn walk(dir: &Dir, rel: &Path, tx: &tokio::sync::mpsc::Sender<Vec<Entry>>) -> HResult<()> {
     let mut stack: Vec<(PathBuf, String)> = vec![(rel.to_path_buf(), String::new())];
     while let Some((abs, prefix)) = stack.pop() {
@@ -556,4 +801,95 @@ fn walk(dir: &Dir, rel: &Path, tx: &tokio::sync::mpsc::Sender<Vec<Entry>>) -> HR
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("ferrite-h-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn batches_respect_the_byte_budget() {
+        let mk = |n: usize| Entry { name: "x".repeat(n), kind: EntryKind::File, size: 0, mtime: None, hidden: false, items: None };
+        let mut b = Batcher::new(1000, entry_cost);
+        let mut out = Vec::new();
+        for i in 0..500 {
+            if let Some(full) = b.push(mk(i % 200)) {
+                out.push(full);
+            }
+        }
+        out.push(b.take());
+        assert_eq!(out.iter().map(Vec::len).sum::<usize>(), 500, "aucune entrée perdue");
+        for batch in &out {
+            let cost: usize = batch.iter().map(entry_cost).sum();
+            assert!(cost <= 1000, "lot de {cost} octets estimés");
+            assert!(!batch.is_empty());
+        }
+        // Le nombre d'entrées par lot reste aussi plafonné.
+        let mut b = Batcher::new(usize::MAX, entry_cost);
+        let n = (0..LIST_BATCH * 2 + 1).filter_map(|_| b.push(mk(1))).count();
+        assert_eq!(n, 2);
+        assert_eq!(b.take().len(), 1);
+    }
+
+    #[test]
+    fn rename_never_overwrites_but_allows_case_change() {
+        let base = tmpdir("rename");
+        std::fs::create_dir_all(base.join("sous")).unwrap();
+        std::fs::write(base.join("photo.jpg"), b"1").unwrap();
+        std::fs::write(base.join("autre.jpg"), b"2").unwrap();
+        let dir = Dir::open_ambient_dir(&base, cap_std::ambient_authority()).unwrap();
+        let e = rename_entry(&dir, Path::new("photo.jpg"), Path::new("autre.jpg")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::AlreadyExists);
+        assert_eq!(std::fs::read(base.join("autre.jpg")).unwrap(), b"2");
+        rename_entry(&dir, Path::new("photo.jpg"), Path::new("sous/photo.jpg")).unwrap();
+        assert!(base.join("sous/photo.jpg").exists());
+        // Changement de casse seul : accepté (volume sensible ou non à la casse).
+        rename_entry(&dir, Path::new("sous/photo.jpg"), Path::new("sous/Photo.JPG")).unwrap();
+        let names: Vec<_> = std::fs::read_dir(base.join("sous")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("Photo.JPG")]);
+        // Deux liens physiques distincts : refus (rename ne ferait rien).
+        std::fs::hard_link(base.join("autre.jpg"), base.join("lien.jpg")).unwrap();
+        let e = rename_entry(&dir, Path::new("autre.jpg"), Path::new("lien.jpg")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::AlreadyExists);
+        let e = rename_entry(&dir, Path::new("absent"), Path::new("x")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partial_is_locked_and_never_shared() {
+        let base = tmpdir("part");
+        let dir = Dir::open_ambient_dir(&base, cap_std::ambient_authority()).unwrap();
+        let part = part_path(Path::new("f.bin"));
+        let (f1, off) = open_part(&dir, &part, true, 10).unwrap();
+        assert_eq!(off, 0);
+        let e = open_part(&dir, &part, true, 10).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Busy, "second envoi simultané refusé");
+        drop(f1);
+        assert!(open_part(&dir, &part, true, 10).is_ok(), "verrou libéré avec le descripteur");
+        // Partiel lié physiquement à un fichier publié (publication interrompue) :
+        // jamais réutilisé, sinon la reprise écrirait dans le fichier publié.
+        std::fs::write(base.join("pub.bin"), b"publie").unwrap();
+        let p2 = part_path(Path::new("pub.bin"));
+        std::fs::hard_link(base.join("pub.bin"), base.join(&p2)).unwrap();
+        let (f2, off) = open_part(&dir, &p2, true, 100).unwrap();
+        assert_eq!(off, 0);
+        drop(f2);
+        assert_eq!(std::fs::read(base.join("pub.bin")).unwrap(), b"publie");
+        // CreateNew : la publication n'écrase jamais une cible apparue entre-temps.
+        std::fs::write(base.join(&part), b"nouveau").unwrap();
+        std::fs::write(base.join("f.bin"), b"existant").unwrap();
+        let e = publish(&dir, &part, Path::new("f.bin"), WriteMode::CreateNew).unwrap_err();
+        assert_eq!(e.code, ErrorCode::AlreadyExists);
+        assert_eq!(std::fs::read(base.join("f.bin")).unwrap(), b"existant");
+        assert!(!base.join(&part).exists(), "partiel retiré");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

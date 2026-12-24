@@ -8,15 +8,23 @@ struct PhotoViewer: View {
     let start: Int
     @Environment(AppModel.self) private var model
     @State private var current: String?
+    /// Position de `current` dans `items`, mise à jour à chaque page : le corps est
+    /// recalculé à chaque image du geste de fermeture, sans recherche linéaire.
+    @State private var index = 0
     @State private var heart = 0
     @State private var chrome = true
     @State private var dragY: CGFloat = 0
     @State private var zoomed = false
-    @State private var busy = false
+    @State private var sharing = false
+    @State private var shareTask: Task<Void, Never>?
+    @State private var shareError: String?
     @State private var showInfo = false
+    #if os(macOS)
+    @FocusState private var focused: Bool
+    #endif
 
-    private var item: MediaItem { items.first(where: { $0.id == current }) ?? items[min(start, items.count - 1)] }
-    private var index: Int { items.firstIndex(of: item) ?? 0 }
+    private var presentation: Presentation { .viewer(items: items, index: start) }
+    private var item: MediaItem { items[min(index, items.count - 1)] }
 
     var body: some View {
         ZStack {
@@ -53,17 +61,56 @@ struct PhotoViewer: View {
                 .transition(.opacity)
             }
         }
-        .onAppear { current = items[min(start, items.count - 1)].id }
+        .onAppear {
+            index = max(0, min(start, items.count - 1))
+            current = items[index].id
+        }
+        .onChange(of: current) { _, id in updateIndex(for: id) }
+        // Viewer fermé pendant le téléchargement : pas de feuille de partage surprise plus tard.
+        .onDisappear { shareTask?.cancel() }
+        .errorAlert("Partage impossible", message: $shareError)
         #if os(macOS)
-        .onKeyPress(.escape) { model.dismissPresentation(); return .handled }
+        // Sans focus, .onKeyPress ne reçoit rien.
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .task { focused = true }
+        .onKeyPress(.escape) { close(); return .handled }
         .onKeyPress(.leftArrow) { step(-1); return .handled }
         .onKeyPress(.rightArrow) { step(1); return .handled }
         #endif
     }
 
+    private func updateIndex(for id: String?) {
+        guard let id, items.indices.contains(index), items[index].id != id else { return }
+        // Le plus souvent, on vient de passer à la page voisine.
+        for i in [index + 1, index - 1] where items.indices.contains(i) && items[i].id == id {
+            index = i
+            return
+        }
+        if let i = items.firstIndex(where: { $0.id == id }) { index = i }
+    }
+
+    private func close() {
+        model.dismiss(presentation)
+    }
+
     private func step(_ d: Int) {
         let i = max(0, min(items.count - 1, index + d))
         withAnimation { current = items[i].id }
+    }
+
+    private func shareCurrent() {
+        let target = item
+        sharing = true
+        shareTask = Task {
+            do {
+                try await model.shareOriginal(target)
+            } catch {
+                shareError = FerriteError.userMessage(for: error)
+            }
+            sharing = false
+        }
     }
 
     private var dismissDrag: some Gesture {
@@ -73,14 +120,14 @@ struct PhotoViewer: View {
                 dragY = v.translation.height
             }
             .onEnded { v in
-                if abs(dragY) > 140 { model.dismissPresentation() }
+                if abs(dragY) > 140 { close() }
                 withAnimation(.spring) { dragY = 0 }
             }
     }
 
     private var topBar: some View {
         HStack {
-            GlassButton("Fermer", systemName: "xmark") { model.dismissPresentation() }
+            GlassButton("Fermer", systemName: "xmark") { close() }
             Spacer()
             VStack(spacing: 2) {
                 Text(Dates.full.string(from: item.date).capitalized).font(.footnote.weight(.semibold))
@@ -96,26 +143,21 @@ struct PhotoViewer: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 22) {
-            GlassButton(model.isFavorite(item) ? "Retirer des favoris" : "Ajouter aux favoris",
-                        systemName: model.isFavorite(item) ? "heart.fill" : "heart", tint: model.isFavorite(item) ? .red : .white) {
+        let favorite = model.isFavorite(item)
+        return HStack(spacing: 22) {
+            GlassButton(favorite ? "Retirer des favoris" : "Ajouter aux favoris",
+                        systemName: favorite ? "heart.fill" : "heart", tint: favorite ? .red : .white) {
                 model.toggleFavorite(item)
             }
-            .sensoryFeedback(.impact, trigger: model.isFavorite(item))
+            .sensoryFeedback(.impact, trigger: favorite)
             #if os(macOS)
             GlassButton("Précédente", systemName: "chevron.left") { step(-1) }
             GlassButton("Suivante", systemName: "chevron.right") { step(1) }
             #endif
-            if busy {
+            if sharing {
                 ProgressView().tint(.white).frame(width: 42, height: 42)
             } else {
-                GlassButton("Partager l'original", systemName: "square.and.arrow.up") {
-                    busy = true
-                    Task {
-                        if let url = try? await model.original(item) { Platform.share(url) }
-                        busy = false
-                    }
-                }
+                GlassButton("Partager l'original", systemName: "square.and.arrow.up") { shareCurrent() }
             }
         }
         .padding(.bottom, 22)
@@ -157,7 +199,10 @@ private struct ViewerPage: View {
     @State private var player: AVPlayer?
     /// Lecture en boucle, comme les vidéos d'Instagram.
     @State private var looper: AVPlayerLooper?
+    /// Téléchargement de la vidéo, annulé si la page disparaît.
+    @State private var videoTask: Task<Void, Never>?
     @State private var loadingVideo = false
+    @State private var videoProgress: Double?
     @State private var videoError: String?
 
     var body: some View {
@@ -188,15 +233,31 @@ private struct ViewerPage: View {
                         if item.isVideo { playVideo() } else { onTap() }
                     }
                 if loadingVideo {
-                    ProgressView("Chargement de la vidéo…").tint(.white).foregroundStyle(.white)
-                        .padding().background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+                    VStack(spacing: 8) {
+                        if let p = videoProgress {
+                            ProgressView(value: p).frame(width: 180)
+                            Text("Chargement de la vidéo… \(Int(p * 100)) %").monospacedDigit()
+                        } else {
+                            ProgressView()
+                            Text("Chargement de la vidéo…")
+                        }
+                    }
+                    .tint(.white)
+                    .foregroundStyle(.white)
+                    .padding()
+                    .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 }
                 if let videoError {
                     Text(videoError).foregroundStyle(.white).padding().background(.red.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
                 }
             }
         }
-        .onDisappear { reset() }
+        .onDisappear {
+            reset()
+            videoTask?.cancel()
+            videoTask = nil
+            loadingVideo = false
+        }
     }
 
     private var magnify: some Gesture {
@@ -227,19 +288,33 @@ private struct ViewerPage: View {
     }
 
     private func playVideo() {
-        guard !loadingVideo else { return }
+        guard videoTask == nil, player == nil else { return }
         loadingVideo = true
         videoError = nil
-        Task {
+        videoProgress = nil
+        let target = item
+        videoTask = Task {
+            let progress = Task {
+                while !Task.isCancelled {
+                    videoProgress = model.downloadProgress(target)
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            defer { progress.cancel() }
             do {
-                let url = try await model.original(item)
+                let url = try await model.original(target)
+                try Task.checkCancellation()
                 let queue = AVQueuePlayer()
                 looper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: url))
                 player = queue
             } catch {
-                videoError = (error as? FerriteError)?.message ?? error.localizedDescription
+                videoError = FerriteError.userMessage(for: error)
             }
+            // Annulée (page quittée) : onDisappear a déjà tout remis à zéro, et une
+            // nouvelle lecture a peut-être commencé depuis.
+            guard !Task.isCancelled else { return }
             loadingVideo = false
+            videoTask = nil
         }
     }
 }
@@ -254,8 +329,15 @@ struct StoryViewer: View {
     @State private var progress: Double = 0
     @State private var paused = false
     @State private var heart = 0
+    /// Fermeture demandée : la boucle s'arrête et on ne ferme qu'une fois.
+    @State private var closing = false
+    #if os(macOS)
+    @FocusState private var focused: Bool
+    #endif
     private let duration: Double = 4.5
     private let tick: Double = 0.05
+
+    private var presentation: Presentation { .story(title: title, items: items) }
 
     var body: some View {
         ZStack {
@@ -297,10 +379,12 @@ struct StoryViewer: View {
                         .foregroundStyle(.white)
                     }
                     Spacer()
-                    Button { model.dismissPresentation() } label: {
+                    Button { close() } label: {
                         Image(systemName: "xmark").font(.title2.weight(.semibold)).foregroundStyle(.white).padding(6)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Fermer")
+                    .help("Fermer")
                 }
                 Spacer()
             }
@@ -309,23 +393,34 @@ struct StoryViewer: View {
             .shadow(radius: 4)
         }
         .task {
-            while !Task.isCancelled {
+            while !Task.isCancelled && !closing {
                 try? await Task.sleep(for: .seconds(tick))
-                if paused { continue }
+                if paused || closing { continue }
                 progress += tick / duration
                 if progress >= 1 { go(1) }
             }
         }
         #if os(macOS)
-        .onKeyPress(.escape) { model.dismissPresentation(); return .handled }
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .task { focused = true }
+        .onKeyPress(.escape) { close(); return .handled }
         .onKeyPress(.leftArrow) { go(-1); return .handled }
         .onKeyPress(.rightArrow) { go(1); return .handled }
         #endif
     }
 
+    private func close() {
+        guard !closing else { return }
+        closing = true
+        model.dismiss(presentation)
+    }
+
     private func go(_ d: Int) {
+        guard !closing else { return }
         let next = index + d
-        if next >= items.count { model.dismissPresentation(); return }
+        if next >= items.count { close(); return }
         withAnimation(.easeInOut(duration: 0.2)) {
             index = max(0, next)
         }

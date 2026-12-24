@@ -8,6 +8,8 @@ struct Thumb: View {
     @Environment(AppModel.self) private var model
     @State private var image: PlatformImage?
     @State private var failed = false
+    /// Nouvel essai après une reconnexion, pour une case restée en échec.
+    @State private var attempt = 0
 
     var body: some View {
         ZStack {
@@ -34,12 +36,20 @@ struct Thumb: View {
                     .shadow(radius: 3)
             }
         }
-        .task(id: "\(item.id)#\(size)") {
+        // Quand la case sort de l'écran, l'annulation de cette tâche abandonne la
+        // demande (annulée côté ImageStore si personne d'autre ne l'attend).
+        .task(id: "\(item.id)#\(size)#\(attempt)") {
             let img = await model.thumbnail(item, size: size)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 image = img
                 failed = img == nil
             }
+        }
+        .onChange(of: model.sessionEpoch) {
+            // Plafonné : un serveur qui coupe à chaque demande ne doit pas faire boucler
+            // reconnexion → nouvel essai → coupure.
+            if failed && attempt < 2 { attempt += 1 }
         }
     }
 }
@@ -75,6 +85,16 @@ extension View {
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(.default, action)
+    }
+
+    /// Alerte « OK » affichée tant que `message` n'est pas nil.
+    func errorAlert(_ title: String, message: Binding<String?>) -> some View {
+        alert(title, isPresented: Binding(get: { message.wrappedValue != nil },
+                                          set: { if !$0 { message.wrappedValue = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
     }
 }
 

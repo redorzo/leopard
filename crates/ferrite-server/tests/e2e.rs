@@ -336,10 +336,124 @@ async fn media_and_thumbnails() {
     assert_eq!(&thumb[..2], &[0xFF, 0xD8], "doit être un JPEG");
     let (_, again) = client.thumbnail("photos", &it.path, 256).await.unwrap();
     assert_eq!(thumb, again, "second appel servi par le cache");
+    // Taille arrondie vers le haut (200 → 256) : même entrée de cache, pas de nouvelle variante.
+    let (_, rounded) = client.thumbnail("photos", &it.path, 200).await.unwrap();
+    assert_eq!(thumb, rounded);
+    let cached: usize = fs::read_dir(data_dir.join("thumbs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().len() == 2)
+        .map(|e| fs::read_dir(e.path()).unwrap().count())
+        .sum();
+    assert_eq!(cached, 1, "une seule miniature en cache");
     let e = client.thumbnail("photos", "../plain.jpg", 256).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::InvalidPath));
     let e = client.thumbnail("photos", "2023 Marseille/notes.txt", 256).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::Unsupported));
+
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Serveur de test avec un utilisateur `rw` sur le partage `data`.
+async fn server_with_user(tag: &str) -> (PathBuf, PathBuf, ferrite_server::Running, Client) {
+    let base = tmp(tag);
+    let share_dir = base.join("share");
+    fs::create_dir_all(&share_dir).unwrap();
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        require_address_validation: false,
+        // fsync du fichier et du dossier parent avant/après publication.
+        fsync: true,
+        shares: vec![ShareConfig { name: "data".into(), path: share_dir.clone(), read_only: false }],
+        ..Config::default()
+    };
+    let data_dir = base.join("server");
+    let running = ferrite_server::start(cfg, &data_dir).await.unwrap();
+    let id = Identity::generate().unwrap();
+    let mut access = BTreeMap::new();
+    access.insert("data".to_string(), Access::Rw);
+    users::modify(&data_dir.join("users.toml"), |f| users::add_key(f, "bob", &id.public_key(), "test", &access)).unwrap();
+    let client = Client::connect(&running.local_addr.to_string(), Some(running.fingerprint), &id, None, "test").await.unwrap();
+    (base, share_dir, running, client)
+}
+
+/// Un dossier de 50 000 entrées dépasse 4 Mio s'il part en une seule trame :
+/// List, Walk et Media doivent découper selon un budget en octets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn huge_directory_is_split_into_bounded_frames() {
+    let (base, share_dir, running, client) = server_with_user("huge").await;
+    let big = share_dir.join("photos");
+    fs::create_dir_all(&big).unwrap();
+    const N: usize = 50_000;
+    for i in 0..N {
+        fs::File::create(big.join(format!("{i:080}.jpg"))).unwrap();
+    }
+    let walk = client.walk("data", "").await.unwrap();
+    assert_eq!(walk.len(), N + 1, "le dossier et toutes ses entrées");
+    assert!(walk.iter().any(|e| e.name == format!("photos/{:080}.jpg", N - 1)));
+    assert_eq!(client.list("data", "photos").await.unwrap().len(), N);
+    let media = client.media("data", "").await.unwrap();
+    assert_eq!(media.len(), N);
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Deux envois vers le même chemin : jamais dans le même fichier partiel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_uploads_to_the_same_path() {
+    let (base, share_dir, running, client) = server_with_user("concurrent").await;
+    let local = base.join("local");
+    fs::create_dir_all(&local).unwrap();
+    let a = pseudo_random(24 * 1024 * 1024, 1);
+    let b = pseudo_random(24 * 1024 * 1024, 2);
+    let (la, lb) = (local.join("a.bin"), local.join("b.bin"));
+    fs::write(&la, &a).unwrap();
+    fs::write(&lb, &b).unwrap();
+    let p = Arc::new(Progress::new());
+
+    // Envoi « en cours » simulé : le partiel est verrouillé → Busy, rien n'est écrit.
+    let part = part_path(&share_dir.join("same.bin"));
+    fs::write(&part, b"envoi en cours").unwrap();
+    let held = fs::File::open(&part).unwrap();
+    assert!(ferrite_server::fsutil::try_lock_exclusive(&held).unwrap());
+    let e = client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, true, &p).await.unwrap_err();
+    assert_eq!(code(&e), Some(ErrorCode::Busy), "{e}");
+    assert_eq!(fs::read(&part).unwrap(), b"envoi en cours", "partiel d'autrui intact");
+    assert!(!share_dir.join("same.bin").exists());
+    drop(held);
+    // Verrou libéré : l'envoi passe (sans reprise : le partiel contient des octets étrangers).
+    client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, false, &p).await.unwrap();
+    assert_eq!(fs::read(share_dir.join("same.bin")).unwrap(), a);
+
+    // Vraie concurrence : chacun réussit ou reçoit Busy, et le fichier publié
+    // est toujours exactement l'un des deux (jamais un mélange).
+    for round in 0..3 {
+        let (ra, rb) = tokio::join!(
+            client.upload_file(&la, "data", "race.bin", WriteMode::Replace, round == 1, true, &p),
+            client.upload_file(&lb, "data", "race.bin", WriteMode::Replace, round == 2, true, &p),
+        );
+        for r in [&ra, &rb] {
+            if let Err(e) = r {
+                assert_eq!(code(e), Some(ErrorCode::Busy), "seul Busy est acceptable : {e}");
+            }
+        }
+        assert!(ra.is_ok() || rb.is_ok());
+        let got = fs::read(share_dir.join("race.bin")).unwrap();
+        assert!(got == a || got == b, "fichier publié corrompu");
+        assert!(!part_path(&share_dir.join("race.bin")).exists(), "aucun partiel laissé");
+    }
+
+    // CreateNew concurrent : un seul gagnant, l'autre reçoit AlreadyExists ou Busy.
+    let (ra, rb) = tokio::join!(
+        client.upload_file(&la, "data", "unique.bin", WriteMode::CreateNew, false, false, &p),
+        client.upload_file(&lb, "data", "unique.bin", WriteMode::CreateNew, false, false, &p),
+    );
+    assert!(ra.is_ok() ^ rb.is_ok(), "exactement un envoi publié");
+    let loser = if ra.is_err() { ra.unwrap_err() } else { rb.unwrap_err() };
+    assert!(matches!(code(&loser), Some(ErrorCode::AlreadyExists | ErrorCode::Busy)), "{loser}");
+    let got = fs::read(share_dir.join("unique.bin")).unwrap();
+    assert!(got == a || got == b);
 
     running.shutdown();
     let _ = fs::remove_dir_all(&base);

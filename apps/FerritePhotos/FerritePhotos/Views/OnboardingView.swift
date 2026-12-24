@@ -133,6 +133,8 @@ struct PrimaryButtonStyle: ButtonStyle {
 struct ErrorCard: View {
     let error: FerriteError
     let publicKey: String
+    @Environment(AppModel.self) private var model
+    @State private var confirmNewFingerprint = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -143,7 +145,14 @@ struct ErrorCard: View {
                 if let exp = error.expected, let got = error.got {
                     Text("Attendue : \(exp)\nReçue : \(got)").font(.system(.caption, design: .monospaced))
                 }
-                Text("Si le serveur a été réinstallé, demandez une nouvelle invitation.").font(.footnote)
+                Text("Cet appareil exige l'empreinte enregistrée lors de la première connexion : une nouvelle invitation n'y change rien. Si vous n'avez pas réinstallé le serveur, n'allez pas plus loin.")
+                    .font(.footnote)
+                // Cas légitime (serveur réinstallé) : un geste délibéré, puis une confirmation.
+                if error.got_fingerprint != nil, model.failedLink != nil {
+                    Button("J'ai réinstallé le serveur…") { confirmNewFingerprint = true }
+                        .buttonStyle(.bordered)
+                        .font(.footnote)
+                }
             case "denied":
                 Label("Accès refusé", systemImage: "lock.fill").font(.headline)
                 Text(error.message).font(.footnote)
@@ -155,16 +164,66 @@ struct ErrorCard: View {
                         .textSelection(.enabled)
                     Button { Platform.copy(error.public_key ?? publicKey) } label: { Image(systemName: "doc.on.doc") }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Copier la clé")
+                        .help("Copier la clé")
                 }
+                retryButton
             default:
                 Label("Connexion impossible", systemImage: "wifi.exclamationmark").font(.headline)
                 Text(error.message).font(.footnote)
+                retryButton
             }
         }
         .foregroundStyle(.black)
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.white.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
+        .alert("Faire confiance à la nouvelle empreinte ?", isPresented: $confirmNewFingerprint) {
+            Button("Annuler", role: .cancel) {}
+            Button("Faire confiance", role: .destructive) {
+                Task { await model.acceptNewFingerprint(for: error) }
+            }
+        } message: {
+            Text("""
+            Empreinte enregistrée : \(error.expected ?? "?")
+            Empreinte reçue : \(error.got ?? "?")
+
+            N'acceptez que si vous avez vous-même réinstallé le serveur (ou changé son certificat) et que l'empreinte reçue est celle qu'affiche « ferrite-server fingerprint » sur le serveur. Sinon, quelqu'un intercepte peut-être la connexion.
+            """)
+        }
+    }
+
+    /// Nouvel essai du serveur enregistré (hors ligne au démarrage, appareil réautorisé…).
+    @ViewBuilder private var retryButton: some View {
+        if model.canRetry && model.phase == .onboarding {
+            Button("Réessayer") { Task { await model.retry() } }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+        }
+    }
+}
+
+/// Échec d'un nouveau lien alors qu'une session est ouverte : on la garde.
+struct ConnectionErrorSheet: View {
+    let error: FerriteError
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ErrorCard(error: error, publicKey: model.publicKey)
+            if !model.host.isEmpty {
+                Text("La connexion à \(model.host) est conservée.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Button("Fermer") { dismiss() }
+                .buttonStyle(.bordered)
+        }
+        .padding(24)
+        .frame(minWidth: 320, maxWidth: 480)
+        .background(Color.gray.opacity(0.12))
+        .presentationDetents([.medium, .large])
     }
 }
 

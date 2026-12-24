@@ -8,14 +8,16 @@
 use crate::client::{Client, is_not_found};
 use crate::paths;
 use crate::proto::WriteMode;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ferrite_core::copy::{ConflictPolicy, Resolution, is_identical, resolve_local, walk_tree};
+use ferrite_core::entry::system_time_to_unix;
 use ferrite_core::util::{is_incompressible_ext, numbered_name, unique_path};
 use ferrite_core::{Entry, EntryKind, Phase, Progress};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -86,15 +88,17 @@ pub async fn download(
 ) -> Result<()> {
     let res = download_inner(&client, &share, &items, &dest, &opts, &progress).await;
     let res = match res {
-        Ok(()) if move_items && !progress.is_cancelled() && progress.error_count() == 0 => {
-            for it in &items {
-                if let Err(e) = client.remove(&share, it).await {
-                    progress.error(format!("suppression de {it} : {e:#}"));
+        Ok(kept) if move_items && !progress.is_cancelled() => {
+            if move_is_safe(&progress, kept) {
+                for it in &items {
+                    if let Err(e) = client.remove(&share, it).await {
+                        progress.error(format!("suppression de {it} : {e:#}"));
+                    }
                 }
             }
             Ok(())
         }
-        other => other,
+        other => other.map(|_| ()),
     };
     if let Err(e) = &res {
         progress.error(format!("{e:#}"));
@@ -110,40 +114,74 @@ async fn download_inner(
     dest: &Path,
     opts: &TransferOptions,
     progress: &Arc<Progress>,
-) -> Result<()> {
+) -> Result<u64> {
     progress.set_phase(Phase::Scanning);
     if !dest.is_dir() {
         bail!("la destination n'est pas un dossier : {}", dest.display());
     }
+    // Éléments distants qui ne seront pas copiés (liens, objets spéciaux,
+    // fichiers différents ignorés) : un déplacement ne doit alors rien supprimer.
+    let kept = Arc::new(AtomicU64::new(0));
+    let mut planned: HashSet<String> = HashSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
+    // Dates des dossiers, remises à la fin (écrire un fichier les modifie).
+    let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let mut tasks: Vec<DownloadTask> = Vec::new();
     for item in items {
+        if progress.is_cancelled() {
+            bail!("annulé");
+        }
         let st = client.stat(share, item).await.with_context(|| format!("« {item} »"))?;
         let name = paths::basename(item);
         if name.is_empty() {
             bail!("impossible de télécharger la racine d'un partage entière : ouvrez-la et sélectionnez son contenu");
         }
+        let name = safe_rel(name)?;
         if st.is_dir() {
-            let mut top = dest.join(name);
+            let mut top = dest.join(&name);
             if top.exists() && !top.is_dir() {
                 top = unique_path(&top);
             }
+            if let (false, Some(m)) = (top.exists(), st.mtime) {
+                dir_times.push((top.clone(), m));
+            }
             dirs.push(top.clone());
             for e in client.walk(share, item).await? {
-                let local = top.join(&e.name);
+                // Le nom vient du serveur : jamais de chemin absolu ni de « .. ».
+                let local = match safe_rel(&e.name) {
+                    Ok(rel) => top.join(rel),
+                    Err(err) => {
+                        progress.error(format!("{err:#}"));
+                        continue;
+                    }
+                };
                 match e.kind {
-                    EntryKind::Dir => dirs.push(local),
+                    EntryKind::Dir => {
+                        // Un dossier local existant qui reçoit une fusion garde sa date.
+                        if let (false, Some(m)) = (local.exists(), e.mtime) {
+                            dir_times.push((local.clone(), m));
+                        }
+                        dirs.push(local);
+                    }
                     EntryKind::File => tasks.push(DownloadTask {
                         remote: paths::join(item, &e.name),
-                        local,
+                        local: reserve_local(&mut planned, local),
                         size: e.size,
                         mtime: e.mtime,
                     }),
-                    _ => {} // liens et objets spéciaux : non transférés
+                    // Liens et objets spéciaux : non transférés.
+                    _ => {
+                        kept.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         } else {
-            tasks.push(DownloadTask { remote: item.clone(), local: dest.join(name), size: st.size, mtime: st.mtime });
+            tasks.push(DownloadTask {
+                remote: item.clone(),
+                local: reserve_local(&mut planned, dest.join(&name)),
+                size: st.size,
+                mtime: st.mtime,
+            });
         }
     }
     progress.add_total(tasks.len() as u64, tasks.iter().map(|t| t.size).sum());
@@ -166,6 +204,7 @@ async fn download_inner(
         }
         let permit = sem.clone().acquire_owned().await?;
         let (client, progress, share, opts) = (client.clone(), progress.clone(), share.to_string(), opts.clone());
+        let kept = kept.clone();
         set.spawn(async move {
             let _permit = permit;
             if progress.is_cancelled() {
@@ -173,6 +212,9 @@ async fn download_inner(
             }
             let path = match resolve_local(&t.local, t.size, t.mtime, opts.conflict) {
                 Resolution::Skip => {
+                    if !local_identical(&t.local, t.size, t.mtime) {
+                        kept.fetch_add(1, Ordering::Relaxed);
+                    }
                     progress.file_skipped(t.size);
                     return;
                 }
@@ -180,7 +222,8 @@ async fn download_inner(
             };
             progress.set_current(paths::basename(&t.remote).to_string());
             let compress = opts.compression.for_name(&t.remote);
-            match client.download_file(&share, &t.remote, &path, compress, opts.resume, &progress).await {
+            let res = busy_retry(&progress, || client.download_file(&share, &t.remote, &path, compress, opts.resume, &progress)).await;
+            match res {
                 Ok(()) => progress.file_done(),
                 Err(e) if progress.is_cancelled() => drop(e),
                 Err(e) => progress.error(format!("{} : {e:#}", t.remote)),
@@ -193,7 +236,83 @@ async fn download_inner(
     while let Some(r) = set.join_next().await {
         r?;
     }
-    Ok(())
+    // Des plus profonds aux parents, pour qu'un parent garde bien sa date.
+    dir_times.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, m) in dir_times {
+        if let Ok(f) = std::fs::File::open(&dir) {
+            let _ = f.set_modified(ferrite_core::entry::unix_to_system_time(m));
+        }
+    }
+    Ok(kept.load(Ordering::Relaxed))
+}
+
+/// Le serveur répond « occupé » quand il est saturé ou qu'un autre envoi vise
+/// déjà le même fichier : on réessaie quelques fois, avec un délai croissant
+/// (0,5 s, 1 s, 2 s, 4 s, 8 s), au lieu de compter tout de suite un échec.
+async fn busy_retry<F, Fut>(progress: &Progress, mut op: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut delay = std::time::Duration::from_millis(500);
+    for _ in 0..5 {
+        match op().await {
+            Err(e) if is_busy(&e) && !progress.is_cancelled() => {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            other => return other,
+        }
+    }
+    op().await
+}
+
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<crate::proto::RemoteError>().is_some_and(|r| r.code == crate::proto::ErrorCode::Busy)
+}
+
+/// Chemin relatif local sûr pour un nom fourni par le serveur : un serveur
+/// malveillant ou compromis ne doit pas pouvoir écrire hors de la destination
+/// (`/Users/x/Library/LaunchAgents/…`, `../../…`, `x/..`).
+fn safe_rel(name: &str) -> Result<PathBuf> {
+    paths::sanitize_target(name).map_err(|e| anyhow!("nom refusé « {name} » : {e}"))
+}
+
+/// Le fichier local a-t-il la même taille et la même date que l'élément ?
+fn local_identical(path: &Path, size: u64, mtime: Option<i64>) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && is_identical(size, mtime, m.len(), m.modified().ok().map(system_time_to_unix)))
+}
+
+/// Réserve un chemin local unique dans le lot, sans tenir compte de la casse :
+/// APFS confond `Photo.JPG` et `photo.jpg`, que le serveur peut avoir tous deux.
+fn reserve_local(planned: &mut HashSet<String>, path: PathBuf) -> PathBuf {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    if planned.insert(key(&path)) {
+        return path;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for n in 2.. {
+        let candidate = path.with_file_name(numbered_name(&name, n));
+        if planned.insert(key(&candidate)) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Un déplacement ne supprime les originaux que si tout a été copié (ou était
+/// déjà identique à destination). Sinon on le dit, et on garde tout.
+fn move_is_safe(progress: &Progress, kept: u64) -> bool {
+    let why = if kept > 0 {
+        format!("{kept} élément(s) non copié(s) (liens, objets spéciaux ou fichiers différents ignorés)")
+    } else if progress.error_count() > 0 {
+        "des erreurs se sont produites".to_string()
+    } else {
+        return true;
+    };
+    progress.error(format!("déplacement : {why}, les originaux sont conservés"));
+    false
 }
 
 struct UploadTask {
@@ -215,16 +334,18 @@ pub async fn upload(
 ) -> Result<()> {
     let res = upload_inner(&client, &items, &share, &dest, &opts, &progress).await;
     let res = match res {
-        Ok(()) if move_items && !progress.is_cancelled() && progress.error_count() == 0 => {
-            for it in &items {
-                let r = if it.is_dir() { std::fs::remove_dir_all(it) } else { std::fs::remove_file(it) };
-                if let Err(e) = r {
-                    progress.error(format!("suppression de {} : {e}", it.display()));
+        Ok(kept) if move_items && !progress.is_cancelled() => {
+            if move_is_safe(&progress, kept) {
+                for it in &items {
+                    let r = if it.is_dir() { std::fs::remove_dir_all(it) } else { std::fs::remove_file(it) };
+                    if let Err(e) = r {
+                        progress.error(format!("suppression de {} : {e}", it.display()));
+                    }
                 }
             }
             Ok(())
         }
-        other => other,
+        other => other.map(|_| ()),
     };
     if let Err(e) = &res {
         progress.error(format!("{e:#}"));
@@ -252,8 +373,9 @@ async fn upload_inner(
     dest: &str,
     opts: &TransferOptions,
     progress: &Arc<Progress>,
-) -> Result<()> {
+) -> Result<u64> {
     progress.set_phase(Phase::Scanning);
+    let mut kept = 0u64;
     let dest = dest.trim_matches('/').to_string();
     // Ce qui existe déjà à destination (chemins relatifs au partage).
     let mut existing: HashMap<String, Entry> = HashMap::new();
@@ -269,12 +391,12 @@ async fn upload_inner(
         let mut top = paths::join(&dest, &name);
         if md.is_dir() {
             match existing.get(&top) {
-                // Fusion avec le dossier distant existant : on récupère son contenu.
+                // Fusion avec le dossier distant existant : on récupère son contenu
+                // (y compris en mode Remplacer, sinon chaque fichier déjà présent
+                // échouerait en « existe déjà »).
                 Some(e) if e.is_dir() => {
-                    if opts.conflict != ConflictPolicy::Replace {
-                        for sub in client.walk(share, &top).await? {
-                            existing.insert(paths::join(&top, &sub.name), sub);
-                        }
+                    for sub in client.walk(share, &top).await? {
+                        existing.insert(paths::join(&top, &sub.name), sub);
                     }
                 }
                 Some(_) => {
@@ -295,17 +417,21 @@ async fn upload_inner(
                 match p.kind {
                     EntryKind::Dir => dirs.push(remote),
                     EntryKind::File => files.push((item.join(&p.rel), remote, p.size, p.mtime)),
-                    _ => {}
+                    _ => kept += 1, // liens et objets spéciaux : non envoyés
                 }
             }
         } else if md.is_file() {
-            let mtime = md.modified().ok().map(ferrite_core::entry::system_time_to_unix);
+            let mtime = md.modified().ok().map(system_time_to_unix);
             files.push((item.clone(), top, md.len(), mtime));
+        } else {
+            kept += 1;
         }
     }
 
-    // Résolution des conflits, sans aucun aller-retour supplémentaire.
-    let names: HashSet<String> = existing.keys().cloned().collect();
+    // Résolution des conflits, sans aucun aller-retour supplémentaire. Chaque
+    // nom choisi est réservé, pour que deux fichiers du lot ne visent pas le même.
+    let mut names: HashSet<String> = existing.keys().cloned().collect();
+    names.extend(files.iter().map(|f| f.1.clone()));
     let mut tasks = Vec::new();
     let mut skipped_bytes = 0u64;
     let mut skipped = 0u64;
@@ -316,6 +442,9 @@ async fn upload_inner(
                 let identical = e.kind == EntryKind::File && is_identical(size, mtime, e.size, e.mtime);
                 match opts.conflict {
                     ConflictPolicy::Skip => {
+                        if !identical {
+                            kept += 1;
+                        }
                         skipped += 1;
                         skipped_bytes += size;
                     }
@@ -325,6 +454,7 @@ async fn upload_inner(
                     }
                     ConflictPolicy::SmartKeepBoth => {
                         let unique = remote_unique(&names, paths::parent(&remote), paths::basename(&remote));
+                        names.insert(unique.clone());
                         tasks.push(UploadTask { local, remote: unique, size, mode: WriteMode::CreateNew });
                     }
                     ConflictPolicy::Replace if e.is_dir() => {
@@ -381,7 +511,11 @@ async fn upload_inner(
             }
             progress.set_current(paths::basename(&t.remote).to_string());
             let compress = opts.compression.for_name(&t.remote);
-            match client.upload_file(&t.local, &share, &t.remote, t.mode, compress, opts.resume, &progress).await {
+            let res = busy_retry(&progress, || {
+                client.upload_file(&t.local, &share, &t.remote, t.mode, compress, opts.resume, &progress)
+            })
+            .await;
+            match res {
                 Ok(()) => progress.file_done(),
                 Err(e) if progress.is_cancelled() => drop(e),
                 Err(e) => progress.error(format!("{} : {e:#}", t.local.display())),
@@ -394,7 +528,7 @@ async fn upload_inner(
     while let Some(r) = set.join_next().await {
         r?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Vrai si l'erreur signifie « n'existe pas » côté serveur.

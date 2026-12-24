@@ -70,6 +70,19 @@ impl KnownServers {
         self.map.get(host).and_then(|s| s.parse().ok())
     }
 
+    /// Empreinte à exiger pour `link`, par ordre de confiance :
+    /// 1. celle que l'utilisateur vient d'accepter explicitement (`trusted`) ;
+    /// 2. celle déjà épinglée pour cet hôte ;
+    /// 3. celle du lien (première connexion par invitation).
+    ///
+    /// Un lien ne remplace JAMAIS en silence une empreinte épinglée : un lien
+    /// forgé (`ferrite://nas.local?fp=<attaquant>`, hôte usurpé sur le réseau
+    /// local) aboutit alors à `FingerprintMismatch`, que l'utilisateur doit
+    /// trancher lui-même.
+    pub fn expected_for(&self, link: &crate::Link, trusted: Option<Fingerprint>) -> Option<Fingerprint> {
+        trusted.or_else(|| self.get(&link.host)).or(link.fingerprint)
+    }
+
     pub fn set(&mut self, host: &str, fp: Fingerprint) -> Result<()> {
         self.map.insert(host.to_string(), fp.to_string());
         std::fs::create_dir_all(config_dir())?;

@@ -20,20 +20,44 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+/// Flux simultanés et fenêtre de connexion une fois authentifié.
+const MAX_STREAMS: u32 = 256;
+const CONN_RECEIVE_WINDOW: u32 = 128 * 1024 * 1024;
+
 /// Réglages de transport pensés pour le débit sur LAN comme sur Internet.
+///
+/// Fenêtres : 32 Mo par flux suffisent pour ~500 Mo/s avec 60 ms de RTT, et la
+/// mémoire tamponnée reste bornée (128 Mo en réception, 64 Mo en émission par
+/// connexion) : important sur iPhone, où une app trop gourmande est tuée.
 pub fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
-    t.max_concurrent_bidi_streams(VarInt::from_u32(256));
+    t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS));
     t.max_concurrent_uni_streams(VarInt::from_u32(0));
-    // Grandes fenêtres : ~1 Go/s par flux même avec 60 ms de RTT.
-    t.stream_receive_window(VarInt::from_u32(64 * 1024 * 1024));
-    t.receive_window(VarInt::from_u32(512 * 1024 * 1024));
-    t.send_window(512 * 1024 * 1024);
+    t.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    t.receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW));
+    t.send_window(64 * 1024 * 1024);
     t.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
     t.keep_alive_interval(Some(Duration::from_secs(15)));
     // BBR : ne s'effondre pas au premier paquet perdu (Wi-Fi, 4G, longue distance).
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
+}
+
+/// Transport côté serveur : tant qu'un client n'est pas authentifié, il n'a
+/// droit qu'à UN flux et à une fenêtre minuscule (un inconnu ne peut ni ouvrir
+/// des centaines de flux ni faire tamponner des centaines de Mo). Appeler
+/// [`raise_after_auth`] une fois l'authentification réussie.
+pub fn server_transport_config() -> TransportConfig {
+    let mut t = transport_config();
+    t.max_concurrent_bidi_streams(VarInt::from_u32(1));
+    t.receive_window(VarInt::from_u32(256 * 1024));
+    t
+}
+
+/// Rend à une connexion authentifiée ses limites normales.
+pub fn raise_after_auth(conn: &quinn::Connection) {
+    conn.set_max_concurrent_bi_streams(VarInt::from_u32(MAX_STREAMS));
+    conn.set_receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW));
 }
 
 /// Configuration serveur : TLS 1.3 uniquement, ALPN Ferrite.
@@ -46,7 +70,7 @@ pub fn server_config(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>)
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0; // pas de 0-RTT : aucune requête rejouable
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    cfg.transport_config(Arc::new(transport_config()));
+    cfg.transport_config(Arc::new(server_transport_config()));
     cfg.migration(true);
     Ok(cfg)
 }

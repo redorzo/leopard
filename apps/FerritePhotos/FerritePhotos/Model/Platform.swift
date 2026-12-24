@@ -53,25 +53,60 @@ enum Platform {
         #endif
     }
 
-    /// Partage / enregistre un fichier téléchargé.
+    /// Partage un fichier téléchargé (iPhone : feuille de partage ; Mac : copie
+    /// dans Téléchargements, montrée dans le Finder).
     @MainActor
-    static func share(_ url: URL) {
+    static func share(_ url: URL) throws {
         #if os(iOS)
         let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        guard var top = scene?.keyWindow?.rootViewController else { return }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard var top = scene?.keyWindow?.rootViewController else {
+            throw FerriteError(kind: "other", message: "Impossible d'ouvrir la feuille de partage.")
+        }
         while let presented = top.presentedViewController { top = presented }
         vc.popoverPresentationController?.sourceView = top.view
         vc.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 1, height: 1)
         top.present(vc, animated: true)
         #else
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-        let dest = downloads.appendingPathComponent(url.lastPathComponent)
-        try? FileManager.default.removeItem(at: dest)
-        try? FileManager.default.copyItem(at: url, to: dest)
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            throw FerriteError(kind: "other", message: "Dossier Téléchargements introuvable.")
+        }
+        let dest = try copyWithoutOverwriting(url, into: downloads)
         NSWorkspace.shared.activateFileViewerSelecting([dest])
         #endif
     }
+
+    #if os(macOS)
+    /// Copie `file` dans `dir` sans jamais écraser un fichier existant :
+    /// « IMG_1234.JPG », puis « IMG_1234 (2).JPG »… Un fichier identique déjà
+    /// présent (même taille, même contenu) est réutilisé au lieu d'être dupliqué.
+    private static func copyWithoutOverwriting(_ file: URL, into dir: URL) throws -> URL {
+        let fm = FileManager.default
+        let name = file.lastPathComponent
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        let size = (try? fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value
+        for n in 1...999 {
+            let candidate = dir.appendingPathComponent(
+                n == 1 ? name : (ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"))
+            guard fm.fileExists(atPath: candidate.path) else {
+                // copyItem échoue si le nom vient d'être pris : rien n'est écrasé.
+                try fm.copyItem(at: file, to: candidate)
+                return candidate
+            }
+            // Comparaison limitée aux fichiers raisonnables : elle lit les deux en entier,
+            // sur le thread principal. Au-delà, une copie de plus (clonée sur APFS).
+            let existing = (try? fm.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.uint64Value
+            if let size, existing == size, size <= 200_000_000,
+               fm.contentsEqual(atPath: candidate.path, andPath: file.path) {
+                return candidate
+            }
+        }
+        throw FerriteError(kind: "other", message: "Trop de fichiers nommés « \(name) » dans Téléchargements.")
+    }
+    #endif
 }
 
 /// Dégradé façon Instagram (anneaux des stories, écran d'accueil).

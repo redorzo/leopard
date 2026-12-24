@@ -16,6 +16,9 @@ struct FeedView: View {
                         Image(systemName: "arrow.clockwise").font(.title3)
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.loading)
+                    .accessibilityLabel("Actualiser")
+                    .help("Actualiser")
                 }
                 if let err = model.loadError {
                     Label(err, systemImage: "wifi.exclamationmark")
@@ -86,6 +89,7 @@ struct PostCard: View {
     @State private var page: String?
     @State private var heart = 0
     @State private var sharing = false
+    @State private var shareError: String?
 
     private var shown: [MediaItem] { Array(album.items.prefix(30)) }
     private var current: MediaItem { shown.first(where: { $0.id == page }) ?? shown[0] }
@@ -97,6 +101,20 @@ struct PostCard: View {
             carousel
             actions
             caption
+        }
+        .errorAlert("Partage impossible", message: $shareError)
+    }
+
+    private func shareCurrent() {
+        let target = current
+        sharing = true
+        Task {
+            do {
+                try await model.shareOriginal(target)
+            } catch {
+                shareError = FerriteError.userMessage(for: error)
+            }
+            sharing = false
         }
     }
 
@@ -168,18 +186,19 @@ struct PostCard: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .sensoryFeedback(.impact, trigger: model.isFavorite(current))
+            .accessibilityLabel(model.isFavorite(current) ? "Retirer des favoris" : "Ajouter aux favoris")
+            .help(model.isFavorite(current) ? "Retirer des favoris" : "Ajouter aux favoris")
             Button { model.present(.viewer(items: album.items, index: album.items.firstIndex(of: current) ?? 0)) } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
             }
-            Button {
-                sharing = true
-                Task {
-                    if let url = try? await model.original(current) { Platform.share(url) }
-                    sharing = false
-                }
-            } label: {
+            .accessibilityLabel("Plein écran")
+            .help("Plein écran")
+            Button { shareCurrent() } label: {
                 if sharing { ProgressView().controlSize(.small) } else { Image(systemName: "paperplane") }
             }
+            .disabled(sharing)
+            .accessibilityLabel("Partager l'original")
+            .help("Partager l'original")
             Spacer()
             if shown.count > 1 {
                 HStack(spacing: 4) {
@@ -192,6 +211,8 @@ struct PostCard: View {
             }
             Spacer()
             Button { model.present(.album(album)) } label: { Image(systemName: "bookmark") }
+                .accessibilityLabel("Voir l'album")
+                .help("Voir l'album")
         }
         .font(.title2)
         .buttonStyle(.plain)

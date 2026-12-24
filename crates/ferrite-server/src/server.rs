@@ -4,11 +4,12 @@ use crate::config::Config;
 use crate::guard::Guard;
 use crate::handlers;
 use crate::users::{Access, UserView, UsersDb};
+use crate::wire;
 use anyhow::{Context, Result, bail};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use ferrite_net::crypto::{self, Fingerprint, random_bytes};
-use ferrite_net::proto::{self, EXPORTER_LABEL, Msg, PROTOCOL_VERSION, ShareInfo};
+use ferrite_net::proto::{EXPORTER_LABEL, Msg, PROTOCOL_VERSION, ShareInfo};
 use ferrite_net::tls;
 use quinn::{Connection, Endpoint, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -37,6 +38,8 @@ pub struct State {
     pub guard: Guard,
     pub media: Arc<crate::media::MediaCache>,
     pub thumbs: crate::media::Thumbs,
+    /// Opérations lourdes simultanées, tous clients confondus (`Busy` au-delà).
+    pub heavy: Semaphore,
     handshakes: Semaphore,
     conns: AtomicUsize,
 }
@@ -56,6 +59,17 @@ impl State {
         v
     }
 }
+
+/// Poignées de main (QUIC + authentification) menées en même temps.
+const MAX_HANDSHAKES: usize = 128;
+/// Attente maximale d'une place de poignée de main avant refus.
+const HANDSHAKE_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Le client doit envoyer son Hello dans ce délai une fois la connexion établie.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Taille maximale d'un message de la poignée de main (avant authentification).
+const MAX_AUTH_MSG: usize = 16 * 1024;
+/// Requêtes traitées en même temps par session ; les suivantes attendent.
+pub const MAX_REQUESTS_PER_SESSION: usize = 32;
 
 /// Identité d'une session authentifiée.
 pub struct Session {
@@ -133,12 +147,17 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
     let addr: SocketAddr = cfg.listen.parse()?;
     let endpoint = tls::server_endpoint(addr, tls::server_config(cert, key)?)?;
     let local_addr = endpoint.local_addr()?;
+    let thumbs = crate::media::Thumbs::new(data_dir.join("thumbs"), cfg.thumb_cache_mb.saturating_mul(1024 * 1024));
+    // Aucune génération en cours au démarrage : le dossier de travail est vidé
+    // avant d'accepter la moindre connexion.
+    let _ = std::fs::remove_dir_all(thumbs.work_dir());
     let state = Arc::new(State {
         guard: Guard::new(cfg.max_auth_failures, cfg.ban_seconds, cfg.max_connections_per_ip),
-        handshakes: Semaphore::new(64),
+        heavy: Semaphore::new(handlers::MAX_HEAVY_OPS),
+        handshakes: Semaphore::new(MAX_HANDSHAKES),
         conns: AtomicUsize::new(0),
         media: Arc::new(crate::media::MediaCache::open(data_dir.join("media-index.bin"))),
-        thumbs: crate::media::Thumbs::new(data_dir.join("thumbs")),
+        thumbs,
         shares,
         users,
         cfg,
@@ -151,6 +170,35 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
         loop {
             tick.tick().await;
             st.guard.cleanup();
+        }
+    });
+    // Cache des miniatures : purge au démarrage puis toutes les heures.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let s = st.clone();
+            if let Ok(n @ 1..) = tokio::task::spawn_blocking(move || s.thumbs.purge(false)).await {
+                info!("cache des miniatures : {n} fichier(s) supprimé(s)");
+            }
+        }
+    });
+    // Envois abandonnés : partiels de plus de 7 jours, au démarrage puis chaque jour.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(86_400));
+        loop {
+            tick.tick().await;
+            for sh in st.shares.values().filter(|s| !s.read_only) {
+                let (dir, name) = (sh.dir.clone(), sh.name.clone());
+                let n = tokio::task::spawn_blocking(move || crate::maintenance::cleanup_partials(&dir, crate::maintenance::PART_MAX_AGE))
+                    .await
+                    .unwrap_or(0);
+                if n > 0 {
+                    info!("partage « {name} » : {n} fichier(s) partiel(s) abandonné(s) supprimé(s)");
+                }
+            }
         }
     });
 
@@ -191,20 +239,46 @@ async fn accept_loop(endpoint: Endpoint, state: Arc<State>) {
 }
 
 async fn handle_connection(incoming: quinn::Incoming, state: Arc<State>) {
-    let conn = match incoming.await {
-        Ok(c) => c,
-        Err(e) => {
-            debug!("poignée de main QUIC échouée : {e}");
+    let ip = incoming.remote_address().ip();
+    // Plafond par préfixe (/64 et /48 en IPv6, /24 en IPv4) : quelques blocs
+    // d'adresses ne suffisent pas à occuper toutes les places.
+    let Some(slot) = state.guard.begin_handshake(ip) else {
+        debug!(%ip, "trop de poignées de main en cours pour ce préfixe");
+        incoming.refuse();
+        return;
+    };
+    // Attente bornée d'une place, plutôt qu'un refus immédiat dès que c'est plein.
+    let permit = match tokio::time::timeout(HANDSHAKE_QUEUE_WAIT, state.handshakes.acquire()).await {
+        Ok(Ok(p)) => p,
+        _ => {
+            debug!(%ip, "serveur saturé de poignées de main");
+            incoming.refuse();
             return;
         }
     };
-    let ip = conn.remote_address().ip();
-    let Ok(permit) = state.handshakes.try_acquire() else {
-        conn.close(VarInt::from_u32(3), b"serveur occupe");
-        return;
+    // Le délai couvre la poignée de main QUIC/TLS ET l'authentification.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(state.cfg.handshake_timeout_secs);
+    let connecting = match incoming.accept() {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("connexion refusée : {e}");
+            return;
+        }
     };
-    let auth = tokio::time::timeout(Duration::from_secs(state.cfg.handshake_timeout_secs), authenticate(&conn, &state)).await;
+    let conn = match tokio::time::timeout_at(deadline, connecting).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            debug!("poignée de main QUIC échouée : {e}");
+            return;
+        }
+        Err(_) => {
+            debug!(%ip, "poignée de main QUIC trop lente");
+            return;
+        }
+    };
+    let auth = tokio::time::timeout_at(deadline, authenticate(&conn, &state)).await;
     drop(permit);
+    drop(slot);
     let session = match auth {
         Ok(Ok(s)) => Arc::new(s),
         Ok(Err(e)) => {
@@ -221,13 +295,29 @@ async fn handle_connection(incoming: quinn::Incoming, state: Arc<State>) {
         }
     };
     state.guard.success(ip);
+    // Avant l'authentification : un seul flux et une petite fenêtre. On les
+    // relève maintenant que le client est connu.
+    tls::raise_after_auth(&conn);
     info!(target: "audit", user = %session.user, device = %session.device, %ip, "connecté");
 
+    // Nombre de requêtes simultanées borné par session : au-delà, les flux
+    // attendent (côté QUIC) qu'une requête se termine.
+    let requests = Arc::new(Semaphore::new(MAX_REQUESTS_PER_SESSION));
     loop {
+        let permit = tokio::select! {
+            p = requests.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            _ = conn.closed() => break,
+        };
         match conn.accept_bi().await {
             Ok((send, recv)) => {
                 let (st, se) = (state.clone(), session.clone());
-                tokio::spawn(async move { handlers::handle_stream(send, recv, se, st).await });
+                tokio::spawn(async move {
+                    handlers::handle_stream(send, recv, se, st).await;
+                    drop(permit);
+                });
             }
             Err(e) => {
                 info!(target: "audit", user = %session.user, %ip, "déconnecté ({e})");
@@ -240,14 +330,21 @@ async fn handle_connection(incoming: quinn::Incoming, state: Arc<State>) {
 /// Envoie un refus et attend qu'il soit livré (sinon la fermeture de la
 /// connexion QUIC l'effacerait avant son arrivée).
 async fn deny(send: &mut quinn::SendStream, reason: String) {
-    if proto::write_msg(send, &Msg::Denied { reason }).await.is_ok() && send.finish().is_ok() {
+    if wire::write_msg(send, &Msg::Denied { reason }).await.is_ok() && send.finish().is_ok() {
         let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
     }
 }
 
-async fn authenticate(conn: &Connection, state: &State) -> Result<Session> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    match proto::read_msg(&mut recv).await? {
+async fn authenticate(conn: &Connection, state: &Arc<State>) -> Result<Session> {
+    // Hello exigé rapidement : une connexion muette libère vite sa place.
+    let (mut send, mut recv, hello) = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let hello = wire::read_msg(&mut recv, MAX_AUTH_MSG).await?;
+        anyhow::Ok((send, recv, hello))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Hello non reçu à temps"))??;
+    match hello {
         Msg::Hello { version, .. } if version == PROTOCOL_VERSION => {}
         Msg::Hello { version, .. } => {
             deny(&mut send, format!("version de protocole {version} non gérée")).await;
@@ -256,8 +353,8 @@ async fn authenticate(conn: &Connection, state: &State) -> Result<Session> {
         _ => bail!("Hello attendu"),
     }
     let nonce: [u8; 32] = random_bytes();
-    proto::write_msg(&mut send, &Msg::Challenge { nonce, server: state.cfg.server_name.clone() }).await?;
-    let (public_key, signature, device, invite) = match proto::read_msg(&mut recv).await? {
+    wire::write_msg(&mut send, &Msg::Challenge { nonce, server: state.cfg.server_name.clone() }).await?;
+    let (public_key, signature, device, invite) = match wire::read_msg(&mut recv, MAX_AUTH_MSG).await? {
         Msg::Auth { public_key, signature, device, invite } => (public_key, signature, device, invite),
         _ => bail!("Auth attendu"),
     };
@@ -272,13 +369,20 @@ async fn authenticate(conn: &Connection, state: &State) -> Result<Session> {
     let device: String = device.chars().filter(|c| !c.is_control()).take(64).collect();
 
     let user = match invite {
-        Some(token) if token.len() <= 64 => match state.users.redeem_invite(&token, &pk, &device) {
-            Ok(u) => u,
-            Err(reason) => {
-                deny(&mut send, reason.clone()).await;
-                bail!("{reason}");
+        Some(token) if token.len() <= 64 => {
+            // Verrou de fichier et fsync : hors du runtime async.
+            let (st, dev) = (state.clone(), device.clone());
+            let res = tokio::task::spawn_blocking(move || st.users.redeem_invite(&token, &pk, &dev))
+                .await
+                .unwrap_or_else(|_| Err("erreur interne du serveur".into()));
+            match res {
+                Ok(u) => u,
+                Err(reason) => {
+                    deny(&mut send, reason.clone()).await;
+                    bail!("{reason}");
+                }
             }
-        },
+        }
         Some(_) => bail!("jeton d'invitation invalide"),
         None => match state.users.lookup_key(&pk) {
             Some(u) => u,
@@ -294,7 +398,7 @@ async fn authenticate(conn: &Connection, state: &State) -> Result<Session> {
         },
     };
     let shares = state.visible_shares(&user);
-    proto::write_msg(&mut send, &Msg::Welcome { user: user.name.clone(), shares }).await?;
+    wire::write_msg(&mut send, &Msg::Welcome { user: user.name.clone(), shares }).await?;
     let _ = send.finish();
     Ok(Session { user: user.name, key: pk, device, ip: conn.remote_address().ip(), conn: conn.clone() })
 }

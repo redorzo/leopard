@@ -125,7 +125,7 @@ fn main() -> Result<()> {
             cfg.validate()?;
             cfg.save(&cfg_path)?;
             if !users_path.exists() {
-                users::save_file(&users_path, &users::UsersFile::default())?;
+                users::modify(&users_path, |_| Ok(()))?;
             }
             let fp = ferrite_server::server::fingerprint(&dir)?;
             println!("✔ Serveur initialisé dans {}", dir.display());
@@ -167,9 +167,7 @@ fn main() -> Result<()> {
             let access = parse_shares(&shares, &cfg)?;
             anyhow::ensure!(valid_user_name(&user), "nom d'utilisateur invalide");
             let ttl_secs = parse_ttl(&ttl)?;
-            let mut file = users::load_file(&users_path)?;
-            let token = users::create_invite(&mut file, &user, access, ttl_secs, uses);
-            users::save_file(&users_path, &file)?;
+            let token = users::modify(&users_path, |file| Ok(users::create_invite(file, &user, access, ttl_secs, uses)))?;
             let host = host.or(cfg.public_host.clone()).unwrap_or_else(local_ip);
             let link = Link {
                 host: ferrite_net::link::with_default_port(&format!("{host}:{}", cfg.port())),
@@ -201,11 +199,12 @@ fn main() -> Result<()> {
             }
         }
         Cmd::RevokeInvite { id } => {
-            let mut file = users::load_file(&users_path)?;
-            let before = file.invites.len();
-            file.invites.retain(|i| i.id != id);
-            anyhow::ensure!(file.invites.len() < before, "invitation {id} introuvable");
-            users::save_file(&users_path, &file)?;
+            users::modify(&users_path, |file| {
+                let before = file.invites.len();
+                file.invites.retain(|i| i.id != id);
+                anyhow::ensure!(file.invites.len() < before, "invitation {id} introuvable");
+                Ok(())
+            })?;
             println!("Invitation {id} révoquée.");
         }
         Cmd::User(cmd) => user_cmd(cmd, &users_path, &cfg_path)?,
@@ -215,18 +214,19 @@ fn main() -> Result<()> {
 }
 
 fn user_cmd(cmd: UserCmd, users_path: &Path, cfg_path: &Path) -> Result<()> {
-    let mut file = users::load_file(users_path)?;
+    // Chaque modification relit users.toml sous le verrou partagé avec le
+    // serveur : une invitation consommée entre-temps n'est jamais ressuscitée.
     match cmd {
         UserCmd::Add { name, key, shares, device } => {
             anyhow::ensure!(valid_user_name(&name), "nom d'utilisateur invalide");
             let cfg = Config::load(cfg_path)?;
             let pk = parse_public_key(&key)?;
             let access = parse_shares(&shares, &cfg)?;
-            users::add_key(&mut file, &name, &pk, &device, &access)?;
-            users::save_file(users_path, &file)?;
+            users::modify(users_path, |file| users::add_key(file, &name, &pk, &device, &access))?;
             println!("Clé ajoutée pour « {name} ».");
         }
         UserCmd::List => {
+            let file = users::load_file(users_path)?;
             if file.users.is_empty() {
                 println!("Aucun utilisateur. Créez une invitation : ferrite-server invite --user NOM --share '*'");
             }
@@ -238,23 +238,27 @@ fn user_cmd(cmd: UserCmd, users_path: &Path, cfg_path: &Path) -> Result<()> {
             }
         }
         UserCmd::Remove { name } => {
-            let before = file.users.len();
-            file.users.retain(|u| u.name != name);
-            file.invites.retain(|i| i.user != name);
-            anyhow::ensure!(file.users.len() < before, "utilisateur {name} introuvable");
-            users::save_file(users_path, &file)?;
+            users::modify(users_path, |file| {
+                let before = file.users.len();
+                file.users.retain(|u| u.name != name);
+                file.invites.retain(|i| i.user != name);
+                anyhow::ensure!(file.users.len() < before, "utilisateur {name} introuvable");
+                Ok(())
+            })?;
             println!("Utilisateur « {name} » supprimé (sessions ouvertes coupées à la prochaine requête).");
         }
         UserCmd::RevokeKey { key } => {
-            let mut n = 0;
-            for u in &mut file.users {
-                let before = u.keys.len();
-                u.keys.retain(|k| !k.public_key.starts_with(&key) && !k.public_key.trim_start_matches("ed25519:").starts_with(&key));
-                n += before - u.keys.len();
-            }
-            anyhow::ensure!(n > 0, "aucune clé ne correspond");
-            anyhow::ensure!(n == 1 || key.len() >= 8, "préfixe ambigu");
-            users::save_file(users_path, &file)?;
+            let n = users::modify(users_path, |file| {
+                let mut n = 0;
+                for u in &mut file.users {
+                    let before = u.keys.len();
+                    u.keys.retain(|k| !k.public_key.starts_with(&key) && !k.public_key.trim_start_matches("ed25519:").starts_with(&key));
+                    n += before - u.keys.len();
+                }
+                anyhow::ensure!(n > 0, "aucune clé ne correspond");
+                anyhow::ensure!(n == 1 || key.len() >= 8, "préfixe ambigu");
+                Ok(n)
+            })?;
             println!("{n} clé(s) révoquée(s).");
         }
     }

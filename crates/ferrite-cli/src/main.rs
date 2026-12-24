@@ -172,7 +172,8 @@ fn remote(url: &str) -> Result<(Link, String)> {
 async fn open(link: &Link) -> Result<Arc<Client>> {
     let id = store::identity()?;
     let mut known = KnownServers::load();
-    let mut expected = link.fingerprint.or(known.get(&link.host));
+    // Jamais l'empreinte du lien avant celle déjà épinglée (lien forgé).
+    let mut expected = known.expected_for(link, None);
     loop {
         match Client::connect(&link.host, expected, &id, link.invite.as_deref(), &store::device_name()).await {
             Ok(c) => {
@@ -227,12 +228,28 @@ async fn run_with_progress(job: impl std::future::Future<Output = Result<()>>, p
             );
         }
     });
-    let res = job.await;
+    // Ctrl-C : annulation propre (les partiels restent pour une reprise) ;
+    // un second Ctrl-C quitte tout de suite.
+    tokio::pin!(job);
+    let res = tokio::select! {
+        r = &mut job => r,
+        _ = tokio::signal::ctrl_c() => {
+            p.cancel();
+            eprintln!("\r\x1b[2KAnnulation… (Ctrl-C à nouveau pour quitter immédiatement)");
+            tokio::select! {
+                r = &mut job => r,
+                _ = tokio::signal::ctrl_c() => std::process::exit(130),
+            }
+        }
+    };
     printer.abort();
     let secs = start.elapsed().as_secs_f64();
     let bytes = p.done_bytes.load(Relaxed);
+    let errors = p.errors();
+    let failed = res.is_err() || !errors.is_empty() || p.is_cancelled();
     eprintln!(
-        "\r\x1b[2K✔ {} fichiers, {} en {} ({} en moyenne){}",
+        "\r\x1b[2K{} {} fichiers, {} en {} ({} en moyenne){}",
+        if failed { "✘" } else { "✔" },
         p.done_files.load(Relaxed),
         format_size(bytes),
         format_duration(secs),
@@ -242,10 +259,27 @@ async fn run_with_progress(job: impl std::future::Future<Output = Result<()>>, p
             n => format!(", {n} identiques ignorés"),
         }
     );
-    for e in p.errors().iter().take(20) {
+    for e in errors.iter().take(20) {
         eprintln!("  ✘ {e}");
     }
-    res
+    if errors.len() > 20 {
+        eprintln!("  … et {} autres erreurs", errors.len() - 20);
+    }
+    // Code de sortie non nul dès qu'un fichier a échoué : `ferrite cp a b && rm -rf a`
+    // ne doit jamais supprimer une source mal copiée.
+    if let Err(e) = res {
+        let msg = format!("{e:#}");
+        if !errors.contains(&msg) {
+            eprintln!("  ✘ {msg}");
+        }
+    }
+    if p.is_cancelled() {
+        bail!("transfert annulé");
+    }
+    if failed {
+        bail!("{} erreur(s) pendant le transfert", errors.len().max(1));
+    }
+    Ok(())
 }
 
 fn bench_list(dir: &std::path::Path, runs: u32) -> Result<()> {
