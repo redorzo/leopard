@@ -1,0 +1,23 @@
+# Builds Rust
+/target/
+/target-apple/
+/dist/
+
+# Bibliothèque Rust précompilée pour Xcode (régénérée par build-rust.sh)
+/apps/FerritePhotos/FerriteKit.xcframework/
+
+# Xcode
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+
+# macOS
+.DS_Store
+
+# Réglages locaux et secrets éventuels
+.claude/settings.local.json
+.env
+*.pem
+*.der
+users.toml

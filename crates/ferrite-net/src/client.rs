@@ -1,0 +1,419 @@
+//! Client Ferrite.
+
+use crate::crypto::{self, Fingerprint, Identity};
+use crate::link::with_default_port;
+use crate::pipe::{self, ReadItem};
+use crate::proto::{self, EXPORTER_LABEL, ErrorCode, MediaItem, Msg, PROTOCOL_VERSION, RemoteError, ShareInfo, WriteMode, kind};
+use crate::tls;
+use anyhow::{Context, Result, anyhow, bail};
+use ferrite_core::{Entry, PART_SUFFIX, Progress, entry::{system_time_to_unix, unix_to_system_time}};
+use quinn::{Connection, Endpoint};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("serveur inconnu (empreinte {0})")]
+    UnknownServer(Fingerprint),
+    #[error(
+        "ALERTE SÉCURITÉ : l'empreinte du serveur a changé (attendue {expected}, reçue {got}). \
+         Possible attaque de l'homme du milieu : connexion refusée."
+    )]
+    FingerprintMismatch { expected: Fingerprint, got: Fingerprint },
+    #[error("accès refusé : {0}")]
+    Denied(String),
+    #[error("{0:#}")]
+    Other(#[from] anyhow::Error),
+}
+
+pub struct Client {
+    endpoint: Endpoint,
+    conn: Connection,
+    pub user: String,
+    pub shares: Vec<ShareInfo>,
+    pub fingerprint: Fingerprint,
+    pub addr: SocketAddr,
+    pub host: String,
+}
+
+async fn resolve(host: &str) -> Result<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(host)
+        .await
+        .with_context(|| format!("adresse introuvable : {host}"))?
+        .collect();
+    // IPv4 d'abord : plus souvent joignable derrière une box.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    addrs.into_iter().next().ok_or_else(|| anyhow!("aucune adresse pour {host}"))
+}
+
+impl Client {
+    /// Se connecte, vérifie l'empreinte du serveur, puis s'authentifie avec la
+    /// clé d'appareil (ou utilise une invitation pour l'enregistrer).
+    pub async fn connect(
+        host: &str,
+        expected: Option<Fingerprint>,
+        identity: &Identity,
+        invite: Option<&str>,
+        device: &str,
+    ) -> Result<Client, ConnectError> {
+        let host = with_default_port(host);
+        let addr = resolve(&host).await?;
+        let endpoint = tls::client_endpoint(addr)?;
+        let seen = Arc::new(Mutex::new(None));
+        let cfg = tls::client_config(expected, seen.clone())?;
+        let connecting = endpoint.connect_with(cfg, addr, "ferrite").map_err(anyhow::Error::from)?;
+        let conn = match tokio::time::timeout(Duration::from_secs(10), connecting).await {
+            Err(_) => return Err(anyhow!("délai dépassé en joignant {host} (pare-feu ? port UDP fermé ?)").into()),
+            Ok(Err(e)) => {
+                let got = *seen.lock().unwrap();
+                return Err(match (expected, got) {
+                    (None, Some(g)) => ConnectError::UnknownServer(g),
+                    (Some(exp), Some(g)) if exp != g => ConnectError::FingerprintMismatch { expected: exp, got: g },
+                    _ => anyhow!("connexion à {host} impossible : {e}").into(),
+                });
+            }
+            Ok(Ok(c)) => c,
+        };
+        let fingerprint = seen.lock().unwrap().context("empreinte absente")?;
+        let auth = tokio::time::timeout(Duration::from_secs(15), authenticate(&conn, identity, invite, device)).await;
+        let (user, shares) = match auth {
+            Err(_) => return Err(anyhow!("délai d'authentification dépassé").into()),
+            Ok(r) => r?,
+        };
+        Ok(Client { endpoint, conn, user, shares, fingerprint, addr, host })
+    }
+
+    /// Récupère l'empreinte d'un serveur sans s'authentifier (première connexion).
+    pub async fn probe(host: &str) -> Result<Fingerprint> {
+        let host = with_default_port(host);
+        let addr = resolve(&host).await?;
+        let endpoint = tls::client_endpoint(addr)?;
+        let seen = Arc::new(Mutex::new(None));
+        let cfg = tls::client_config(None, seen.clone())?;
+        let connecting = endpoint.connect_with(cfg, addr, "ferrite")?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), connecting).await;
+        endpoint.close(0u32.into(), b"");
+        let fp = *seen.lock().unwrap();
+        fp.ok_or_else(|| anyhow!("aucune réponse de {host} (pare-feu ? port UDP fermé ?)"))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
+    }
+
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"bye");
+        self.endpoint.close(0u32.into(), b"bye");
+    }
+
+    async fn call(&self, req: &Msg) -> Result<Msg> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, req).await?;
+        send.finish()?;
+        proto::check(proto::read_msg(&mut recv).await?)
+    }
+
+    async fn expect_ok(&self, req: &Msg) -> Result<()> {
+        match self.call(req).await? {
+            Msg::Ok => Ok(()),
+            other => bail!("réponse inattendue : {other:?}"),
+        }
+    }
+
+    async fn collect_entries(&self, req: &Msg) -> Result<Vec<Entry>> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, req).await?;
+        send.finish()?;
+        let mut out = Vec::new();
+        loop {
+            match proto::check(proto::read_msg(&mut recv).await?)? {
+                Msg::Entries { entries, done } => {
+                    out.extend(entries);
+                    if done {
+                        return Ok(out);
+                    }
+                }
+                other => bail!("réponse inattendue : {other:?}"),
+            }
+        }
+    }
+
+    pub async fn shares(&self) -> Result<Vec<ShareInfo>> {
+        match self.call(&Msg::Shares).await? {
+            Msg::ShareList(s) => Ok(s),
+            other => bail!("réponse inattendue : {other:?}"),
+        }
+    }
+
+    pub async fn list(&self, share: &str, path: &str) -> Result<Vec<Entry>> {
+        self.collect_entries(&Msg::List { share: share.into(), path: path.into() }).await
+    }
+
+    /// Parcours récursif : noms relatifs à `path`, séparés par `/`.
+    pub async fn walk(&self, share: &str, path: &str) -> Result<Vec<Entry>> {
+        self.collect_entries(&Msg::Walk { share: share.into(), path: path.into() }).await
+    }
+
+    pub async fn stat(&self, share: &str, path: &str) -> Result<Entry> {
+        match self.call(&Msg::Stat { share: share.into(), path: path.into() }).await? {
+            Msg::StatResult(e) => Ok(e),
+            other => bail!("réponse inattendue : {other:?}"),
+        }
+    }
+
+    /// `Ok(None)` si le chemin n'existe pas.
+    pub async fn try_stat(&self, share: &str, path: &str) -> Result<Option<Entry>> {
+        match self.stat(share, path).await {
+            Ok(e) => Ok(Some(e)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Toutes les photos et vidéos sous `path` (récursif), avec métadonnées.
+    pub async fn media(&self, share: &str, path: &str) -> Result<Vec<MediaItem>> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, &Msg::Media { share: share.into(), path: path.into() }).await?;
+        send.finish()?;
+        let mut out = Vec::new();
+        loop {
+            match proto::check(proto::read_msg(&mut recv).await?)? {
+                Msg::MediaEntries { items, done } => {
+                    out.extend(items);
+                    if done {
+                        return Ok(out);
+                    }
+                }
+                other => bail!("réponse inattendue : {other:?}"),
+            }
+        }
+    }
+
+    /// Miniature JPEG/PNG générée par le serveur. Renvoie `(type MIME, octets)`.
+    pub async fn thumbnail(&self, share: &str, path: &str, max: u32) -> Result<(String, Vec<u8>)> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, &Msg::Thumb { share: share.into(), path: path.into(), max }).await?;
+        send.finish()?;
+        let (mime, len) = match proto::check(proto::read_msg(&mut recv).await?)? {
+            Msg::ThumbData { mime, len } => (mime, len),
+            other => bail!("réponse inattendue : {other:?}"),
+        };
+        let mut buf = Vec::new();
+        match proto::read_frame(&mut recv, &mut buf).await? {
+            Some((kind::RAW, n)) if n as u64 == len => {
+                buf.truncate(n);
+                Ok((mime, buf))
+            }
+            _ => bail!("miniature invalide"),
+        }
+    }
+
+    pub async fn mkdir(&self, share: &str, path: &str) -> Result<()> {
+        self.expect_ok(&Msg::Mkdir { share: share.into(), path: path.into() }).await
+    }
+
+    pub async fn remove(&self, share: &str, path: &str) -> Result<()> {
+        self.expect_ok(&Msg::Remove { share: share.into(), path: path.into() }).await
+    }
+
+    pub async fn rename(&self, share: &str, from: &str, to: &str) -> Result<()> {
+        self.expect_ok(&Msg::Rename { share: share.into(), from: from.into(), to: to.into() }).await
+    }
+
+    /// Télécharge un fichier vers `dest` (écrit dans un `.nom.ferrite-part`
+    /// caché, vérifié en BLAKE3, puis renommé de façon atomique).
+    pub async fn download_file(
+        &self,
+        share: &str,
+        remote: &str,
+        dest: &Path,
+        compress: bool,
+        resume: bool,
+        progress: &Arc<Progress>,
+    ) -> Result<()> {
+        let part = part_path(dest);
+        let want_offset = if resume { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) } else { 0 };
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, &Msg::Read { share: share.into(), path: remote.into(), offset: want_offset, compress })
+            .await?;
+        send.finish()?;
+        let (size, mtime, offset) = match proto::check(proto::read_msg(&mut recv).await?)? {
+            Msg::ReadStart { size, mtime, offset } => (size, mtime, offset),
+            other => bail!("réponse inattendue : {other:?}"),
+        };
+        if offset > size || offset > want_offset {
+            bail!("reprise incohérente");
+        }
+
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part)?;
+        file.set_len(offset)?;
+        progress.add_bytes(offset);
+        let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), Some(progress.clone()));
+
+        let mut buf = Vec::new();
+        let outcome: Result<([u8; 32], u64)> = async {
+            loop {
+                if progress.is_cancelled() {
+                    let _ = recv.stop(0u32.into());
+                    bail!("annulé");
+                }
+                match proto::read_frame(&mut recv, &mut buf).await? {
+                    None => bail!("flux terminé prématurément"),
+                    Some((kind::MSG, len)) => match proto::check(proto::decode(&buf[..len])?)? {
+                        Msg::ReadDone { hash, bytes } => return Ok((hash, bytes)),
+                        other => bail!("réponse inattendue : {other:?}"),
+                    },
+                    Some((k, len)) => {
+                        let mut data = std::mem::take(&mut buf);
+                        data.truncate(len);
+                        tx.send((k, data)).await.map_err(|_| anyhow!("écriture locale interrompue"))?;
+                    }
+                }
+            }
+        }
+        .await;
+        drop(tx);
+        let written = writer.await?;
+
+        let (hash, bytes) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                if !resume {
+                    let _ = std::fs::remove_file(&part);
+                }
+                // Une erreur d'écriture locale est plus parlante que « flux interrompu ».
+                if let Err(we) = written {
+                    return Err(anyhow!(we).context(format!("écriture de {}", dest.display())));
+                }
+                return Err(e);
+            }
+        };
+        let w = written.with_context(|| format!("écriture de {}", dest.display()))?;
+        if w.hash != hash || w.bytes != bytes || offset + bytes != size {
+            let _ = std::fs::remove_file(&part);
+            return Err(RemoteError { code: ErrorCode::Integrity, message: "somme de contrôle BLAKE3 invalide".into() }.into());
+        }
+        if let Some(m) = mtime {
+            let _ = w.file.set_modified(unix_to_system_time(m));
+        }
+        drop(w);
+        std::fs::rename(&part, dest).with_context(|| format!("renommage vers {}", dest.display()))?;
+        Ok(())
+    }
+
+    /// Envoie un fichier local. Le serveur écrit dans un fichier partiel, vérifie
+    /// le BLAKE3 du fichier complet puis renomme de façon atomique.
+    pub async fn upload_file(
+        &self,
+        local: &Path,
+        share: &str,
+        remote: &str,
+        mode: WriteMode,
+        compress: bool,
+        resume: bool,
+        progress: &Arc<Progress>,
+    ) -> Result<()> {
+        let file = std::fs::File::open(local).with_context(|| format!("ouverture de {}", local.display()))?;
+        let md = file.metadata()?;
+        let size = md.len();
+        let mtime = md.modified().ok().map(system_time_to_unix);
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(
+            &mut send,
+            &Msg::Write { share: share.into(), path: remote.into(), size, mtime, resume, mode },
+        )
+        .await?;
+        let offset = match proto::check(proto::read_msg(&mut recv).await?)? {
+            Msg::WriteReady { offset } if offset <= size => offset,
+            other => bail!("réponse inattendue : {other:?}"),
+        };
+        progress.add_bytes(offset);
+        let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
+
+        let sent: Result<()> = async {
+            loop {
+                if progress.is_cancelled() {
+                    let _ = send.reset(0u32.into());
+                    bail!("annulé");
+                }
+                match rx.recv().await {
+                    Some(Ok(ReadItem::Chunk { kind, data, raw_len })) => {
+                        proto::write_frame(&mut send, kind, &data).await?;
+                        progress.add_bytes(raw_len as u64);
+                    }
+                    Some(Ok(ReadItem::End { hash, bytes })) => {
+                        proto::write_msg(&mut send, &Msg::WriteDone { hash, bytes }).await?;
+                        send.finish()?;
+                        return Ok(());
+                    }
+                    Some(Err(e)) => {
+                        let _ = send.reset(0u32.into());
+                        return Err(anyhow!(e).context(format!("lecture de {}", local.display())));
+                    }
+                    None => bail!("lecture interrompue"),
+                }
+            }
+        }
+        .await;
+
+        // Même en cas d'échec d'envoi, la réponse du serveur explique souvent pourquoi.
+        let reply = tokio::time::timeout(Duration::from_secs(if sent.is_ok() { 300 } else { 2 }), proto::read_msg(&mut recv)).await;
+        match (sent, reply) {
+            (_, Ok(Ok(Msg::Error { code, message }))) => Err(RemoteError { code, message }.into()),
+            (Ok(()), Ok(Ok(Msg::Ok))) => Ok(()),
+            (Ok(()), Ok(Ok(other))) => bail!("réponse inattendue : {other:?}"),
+            (Ok(()), Ok(Err(e))) => Err(e),
+            (Ok(()), Err(_)) => bail!("le serveur n'a pas confirmé l'écriture"),
+            (Err(e), _) => Err(e),
+        }
+    }
+}
+
+async fn authenticate(
+    conn: &Connection,
+    identity: &Identity,
+    invite: Option<&str>,
+    device: &str,
+) -> Result<(String, Vec<ShareInfo>), ConnectError> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(anyhow::Error::from)?;
+    proto::write_msg(&mut send, &Msg::Hello { version: PROTOCOL_VERSION, client: format!("ferrite/{}", env!("CARGO_PKG_VERSION")) })
+        .await?;
+    let nonce = match proto::read_msg(&mut recv).await? {
+        Msg::Challenge { nonce, .. } => nonce,
+        Msg::Denied { reason } => return Err(ConnectError::Denied(reason)),
+        other => return Err(anyhow!("réponse inattendue : {other:?}").into()),
+    };
+    let mut exporter = [0u8; 32];
+    conn.export_keying_material(&mut exporter, EXPORTER_LABEL, b"")
+        .map_err(|_| anyhow!("exporter TLS indisponible"))?;
+    let pk = identity.public_key();
+    let signature = identity.sign(&crypto::auth_transcript(&exporter, &nonce, &pk));
+    proto::write_msg(
+        &mut send,
+        &Msg::Auth { public_key: pk.to_vec(), signature, device: device.into(), invite: invite.map(str::to_string) },
+    )
+    .await?;
+    let res = match proto::read_msg(&mut recv).await? {
+        Msg::Welcome { user, shares } => Ok((user, shares)),
+        Msg::Denied { reason } => Err(ConnectError::Denied(reason)),
+        other => Err(anyhow!("réponse inattendue : {other:?}").into()),
+    };
+    let _ = send.finish();
+    res
+}
+
+/// Chemin du fichier partiel caché : `dossier/.nom.ferrite-part`.
+pub fn part_path(dest: &Path) -> PathBuf {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dest.with_file_name(format!(".{name}{PART_SUFFIX}"))
+}
+
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RemoteError>().is_some_and(|r| r.code == ErrorCode::NotFound)
+}

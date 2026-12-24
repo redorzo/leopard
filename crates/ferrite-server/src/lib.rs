@@ -1,0 +1,26 @@
+//! Serveur de fichiers Ferrite.
+//!
+//! Comparé à Samba : un seul port UDP, TLS 1.3 (post-quantique hybride)
+//! obligatoire, aucun mot de passe, invitations à usage unique, bac à sable
+//! `cap-std` par partage, bannissement automatique, révocation instantanée,
+//! journal d'audit, et un code 100 % Rust côté protocole.
+
+pub mod config;
+pub mod guard;
+pub mod handlers;
+pub mod media;
+pub mod server;
+pub mod users;
+
+pub use config::{Config, ShareConfig};
+pub use server::{Running, start};
+
+use std::path::PathBuf;
+
+/// Dossier de données par défaut : `$FERRITE_DIR` ou `~/.ferrite-server`.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("FERRITE_DIR") {
+        return PathBuf::from(d);
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".ferrite-server")
+}

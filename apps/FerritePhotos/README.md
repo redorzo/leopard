@@ -1,0 +1,109 @@
+# Ferrite Photos
+
+Tes souvenirs de vacances, façon Instagram, directement depuis ton serveur Ferrite.
+Une seule app SwiftUI pour **iPhone (iOS 17+)** et **Mac (macOS 14+)**.
+
+- **Fil** : un « post » par voyage, avec carrousel, lieu (déduit du GPS des photos), double-tap ❤️ et partage.
+- **Stories** : « Il y a 4 ans aujourd'hui… », puis un rond par voyage. Défilement auto, appui long pour mettre en pause.
+- **Explorer** : toutes les photos et vidéos par mois, avec un filtre Photos / Vidéos.
+- **Favoris**, **Profil** (statistiques, grille des voyages, carte des lieux, sécurité, cache).
+- **Visionneuse** : zoom par pincement, glisser pour fermer, infos EXIF, vidéos en boucle, flèches du clavier sur Mac.
+
+Les voyages sont les dossiers de premier niveau du partage (`2024-08 San Francisco/…`). Si les photos sont toutes à la racine, l'app les regroupe automatiquement dès qu'il y a plus de 48 h d'écart entre deux prises de vue.
+
+## Comment ça marche
+
+```
+iPhone / Mac ── SwiftUI ── FerriteKit.xcframework (Rust : ferrite-ffi → ferrite-net)
+                                   │  QUIC + TLS 1.3, serveur épinglé, clé d'appareil Ed25519
+                                   ▼
+                          ferrite-server  ── index des médias (dates EXIF, GPS, vidéos)
+                                          ── miniatures générées et mises en cache côté serveur
+```
+
+Il n'y a ni cloud ni compte : l'app ne parle qu'à ton serveur. Les miniatures (≈ 20 à 30 Ko) sont produites par le serveur. L'original n'est téléchargé que pour une vidéo ou un partage, et son intégrité est vérifiée par BLAKE3.
+
+## 1. Préparer le serveur
+
+Sur la machine qui contient les photos :
+
+```bash
+cargo build --release -p ferrite-server
+```
+
+```bash
+./target/release/ferrite-server init --share photos=/chemin/vers/Photos --public-host photos.mondomaine.fr
+```
+
+```bash
+./target/release/ferrite-server run
+```
+
+Pour un accès depuis l'extérieur, redirige le port **UDP 7744** de ta box vers ce serveur. Seul QUIC est exposé : pas de SMB, pas de HTTP.
+
+Miniatures : sur macOS, le serveur utilise `sips` et `qlmanage` (déjà installés). Sur Linux, installe `ffmpeg`.
+
+## 2. Compiler l'app
+
+Prérequis : Xcode et `rustup`, avec les cibles iOS :
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+```
+
+Compiler la partie Rust (iPhone, simulateur et Mac, environ 2 min la première fois) :
+
+```bash
+./apps/FerritePhotos/build-rust.sh
+```
+
+Puis ouvrir le projet :
+
+```bash
+open apps/FerritePhotos/FerritePhotos.xcodeproj
+```
+
+- **Mac** : choisis la destination « My Mac », puis ⌘R.
+- **iPhone** : branche-le, puis dans *Signing & Capabilities* choisis ton équipe (un identifiant Apple gratuit suffit : l'app reste alors valable 7 jours, il faut la relancer depuis Xcode ensuite). Si l'identifiant `fr.ferrite.photos` est déjà pris, change-le. Choisis l'iPhone comme destination, puis ⌘R. Au premier lancement, autorise le développeur dans *Réglages → Général → VPN et gestion de l'appareil*.
+
+Relance `build-rust.sh` après chaque modification du code Rust (`crates/ferrite-net`, `crates/ferrite-ffi`).
+
+## 3. Connecter un appareil
+
+Sur le serveur :
+
+```bash
+./target/release/ferrite-server invite --user maxime --share photos:ro
+```
+
+La commande affiche un **QR code** et un lien `ferrite://…`. Ensuite :
+
+- **iPhone** : « Scanner le QR code d'invitation » dans l'app (ou vise le QR avec l'appareil photo de l'iPhone) ;
+- **Mac** : colle le lien dans l'app, ou ouvre-le (`open "ferrite://…"`).
+
+L'invitation sert une seule fois et expire au bout de 24 h. L'empreinte du serveur est incluse dans le lien : l'app la vérifie avant même de s'authentifier. Après cette première connexion, l'appareil est enregistré par sa clé, et l'app se reconnecte toute seule.
+
+Révoquer un appareil perdu (effet immédiat, même sur une session ouverte) :
+
+```bash
+./target/release/ferrite-server user list
+```
+
+```bash
+./target/release/ferrite-server user revoke-key <début-de-la-clé>
+```
+
+## En cas de souci
+
+| Message dans l'app | Cause | Que faire |
+|---|---|---|
+| « Nouveau serveur » + empreinte | lien sans empreinte | compare avec `ferrite-server fingerprint`, puis accepte |
+| « Alerte de sécurité » (empreinte attendue / reçue) | certificat différent : autre serveur, réinstallation, ou interception | ne continue pas tant que ce n'est pas expliqué |
+| « Accès refusé » + clé de l'appareil | appareil inconnu ou révoqué | nouvelle invitation, ou `ferrite-server user add maxime --key <clé> --share photos:ro` |
+| « Connexion impossible » depuis l'extérieur | port fermé | ouvre l'**UDP** 7744 (pas TCP) |
+
+## Limites connues
+
+- Une vidéo est téléchargée en entier avant d'être lue (pas de streaming progressif). C'est rapide sur le réseau local, plus long en 4G pour une grosse vidéo.
+- Il faut ouvrir l'app pour qu'elle se mette à jour : pas de synchronisation en arrière-plan ni de notification « souvenir du jour ».
+- L'identifiant d'app et la signature sont à régler soi-même dans Xcode. Aucun build signé n'est fourni.

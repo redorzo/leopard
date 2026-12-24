@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-ffi"
+description = "Ferrite pour Swift (iOS / macOS) : API C bloquante, résultats JSON."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-net.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+serde_json = "1"

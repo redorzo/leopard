@@ -1,0 +1,4 @@
+module FerriteFFI {
+    header "ferrite.h"
+    export *
+}

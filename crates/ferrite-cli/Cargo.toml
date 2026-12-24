@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-cli"
+description = "Ferrite en ligne de commande : ls, get, put, cp, bench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-net.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
