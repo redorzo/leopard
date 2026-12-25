@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferrite-core.workspace = true
-ferrite-net.workspace = true
+ferrite-net = { workspace = true, features = ["fast-apple-datapath"] }
 anyhow.workspace = true
 serde.workspace = true
 tokio.workspace = true
@@ -27,6 +27,7 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
 dirs.workspace = true
 rayon.workspace = true
 blake3.workspace = true

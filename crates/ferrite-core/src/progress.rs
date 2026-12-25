@@ -39,6 +39,14 @@ impl Progress {
         self.done_bytes.fetch_add(n, Relaxed);
     }
 
+    /// Retire les octets comptés par une tentative abandonnée (relance depuis zéro).
+    pub fn sub_bytes(&self, n: u64) {
+        let mut cur = self.done_bytes.load(Relaxed);
+        while let Err(v) = self.done_bytes.compare_exchange_weak(cur, cur.saturating_sub(n), Relaxed, Relaxed) {
+            cur = v;
+        }
+    }
+
     pub fn file_done(&self) {
         self.done_files.fetch_add(1, Relaxed);
     }

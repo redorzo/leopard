@@ -222,6 +222,7 @@ async fn end_to_end() {
 }
 
 /// Segment APP1 EXIF minimal : DateTimeOriginal + GPS.
+#[cfg(target_os = "macos")]
 fn exif_app1(date: &str, lat: (u32, u32, u32), lon: (u32, u32, u32)) -> Vec<u8> {
     let mut t: Vec<u8> = Vec::new();
     let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
@@ -312,6 +313,17 @@ async fn media_and_thumbnails() {
     };
     let data_dir = base.join("server");
     let running = ferrite_server::start(cfg, &data_dir).await.unwrap();
+    // Préparation au démarrage : index puis miniatures, sans aucune demande.
+    let thumbs_in_cache = || -> usize {
+        fs::read_dir(data_dir.join("thumbs"))
+            .map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().len() == 2).map(|e| fs::read_dir(e.path()).unwrap().count()).sum())
+            .unwrap_or(0)
+    };
+    let t = std::time::Instant::now();
+    while thumbs_in_cache() == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(thumbs_in_cache() > 0, "miniatures préparées dès le démarrage");
     let users_path = data_dir.join("users.toml");
     let id = Identity::generate().unwrap();
     let mut file = users::load_file(&users_path).unwrap();
@@ -339,13 +351,10 @@ async fn media_and_thumbnails() {
     // Taille arrondie vers le haut (200 → 256) : même entrée de cache, pas de nouvelle variante.
     let (_, rounded) = client.thumbnail("photos", &it.path, 200).await.unwrap();
     assert_eq!(thumb, rounded);
-    let cached: usize = fs::read_dir(data_dir.join("thumbs"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().len() == 2)
-        .map(|e| fs::read_dir(e.path()).unwrap().count())
-        .sum();
-    assert_eq!(cached, 1, "une seule miniature en cache");
+    // 256 px, plus celle du fil (1080 px) préparée en tâche de fond ; jamais
+    // de variante à 200 px (déjà prouvé par l'égalité ci-dessus).
+    let cached = thumbs_in_cache();
+    assert!((1..=2).contains(&cached), "{cached} miniatures en cache");
     let e = client.thumbnail("photos", "../plain.jpg", 256).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::InvalidPath));
     let e = client.thumbnail("photos", "2023 Marseille/notes.txt", 256).await.unwrap_err();
@@ -455,6 +464,105 @@ async fn concurrent_uploads_to_the_same_path() {
     let got = fs::read(share_dir.join("unique.bin")).unwrap();
     assert!(got == a || got == b);
 
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Droit d'exécution conservé dans les deux sens, jamais setuid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_bit_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, share_dir, running, client) = server_with_user("exec").await;
+    let local = base.join("local");
+    fs::create_dir_all(&local).unwrap();
+    let script = local.join("build.sh");
+    fs::write(&script, b"#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o4755)).unwrap();
+    let plain = local.join("notes.txt");
+    fs::write(&plain, b"texte").unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+    let p = Arc::new(Progress::new());
+    for f in [&script, &plain] {
+        let name = f.file_name().unwrap().to_str().unwrap();
+        client.upload_file(f, "data", name, WriteMode::Replace, false, false, &p).await.unwrap();
+    }
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&share_dir.join("build.sh")) & 0o111, 0o111, "exécutable côté serveur");
+    assert_eq!(mode(&share_dir.join("build.sh")) & 0o7000, 0, "jamais setuid/setgid");
+    assert_eq!(mode(&share_dir.join("notes.txt")) & 0o111, 0, "un fichier ordinaire le reste");
+
+    let dl = base.join("dl");
+    fs::create_dir_all(&dl).unwrap();
+    for name in ["build.sh", "notes.txt"] {
+        client.download_file("data", name, &dl.join(name), false, false, &p).await.unwrap();
+    }
+    assert_eq!(mode(&dl.join("build.sh")) & 0o111, 0o111, "exécutable après téléchargement");
+    assert_eq!(mode(&dl.join("notes.txt")) & 0o111, 0);
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Reprise sur un fichier modifié depuis l'interruption : le partiel périmé
+/// est jeté et le transfert repart de zéro, au lieu d'échouer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_partial_restarts_from_zero() {
+    let (base, share_dir, running, client) = server_with_user("stale").await;
+    let client = Arc::new(client);
+    let data = pseudo_random(6 * 1024 * 1024, 9);
+    fs::write(share_dir.join("film.bin"), &data).unwrap();
+
+    // Téléchargement : un partiel de 2 Mio d'une ancienne version du fichier.
+    let dl = base.join("dl");
+    fs::create_dir_all(&dl).unwrap();
+    fs::write(part_path(&dl.join("film.bin")), pseudo_random(2 * 1024 * 1024, 1)).unwrap();
+    let p = Arc::new(Progress::new());
+    let opts = TransferOptions { resume: true, ..TransferOptions::default() };
+    transfer::download(client.clone(), "data".into(), vec!["film.bin".into()], dl.clone(), opts.clone(), false, p.clone())
+        .await
+        .unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(dl.join("film.bin")).unwrap() == data, "contenu identique à la version actuelle");
+    assert!(!part_path(&dl.join("film.bin")).exists());
+    assert_eq!(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed), data.len() as u64, "progression exacte malgré la relance");
+
+    // Envoi : un partiel périmé côté serveur.
+    let local = base.join("local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("up.bin"), &data).unwrap();
+    fs::create_dir_all(share_dir.join("dest")).unwrap();
+    fs::write(part_path(&share_dir.join("dest").join("up.bin")), pseudo_random(3 * 1024 * 1024, 2)).unwrap();
+    let p = Arc::new(Progress::new());
+    transfer::upload(client.clone(), vec![local.join("up.bin")], "data".into(), "dest".into(), opts, false, p.clone())
+        .await
+        .unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(share_dir.join("dest").join("up.bin")).unwrap() == data);
+    assert_eq!(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed), data.len() as u64);
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Une image disque surtout vide reste creuse après téléchargement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_file_stays_sparse() {
+    use std::os::unix::fs::MetadataExt;
+    let (base, share_dir, running, client) = server_with_user("sparse").await;
+    let img = share_dir.join("disk.img");
+    let f = fs::File::create(&img).unwrap();
+    f.set_len(64 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut content = fs::read(&img).unwrap();
+    // Au milieu : 32 Mio vides de part et d'autre (APFS creuse à partir de ~16 Mio).
+    content[32 * 1024 * 1024..32 * 1024 * 1024 + 5].copy_from_slice(b"boot!");
+    fs::write(&img, &content).unwrap();
+    let dl = base.join("dl");
+    fs::create_dir_all(&dl).unwrap();
+    let p = Arc::new(Progress::new());
+    client.download_file("data", "disk.img", &dl.join("disk.img"), false, false, &p).await.unwrap();
+    let md = fs::metadata(dl.join("disk.img")).unwrap();
+    assert_eq!(md.len(), 64 * 1024 * 1024);
+    assert!(md.blocks() * 512 < 4 * 1024 * 1024, "{} octets alloués pour 64 Mio", md.blocks() * 512);
+    assert!(fs::read(dl.join("disk.img")).unwrap() == content);
     running.shutdown();
     let _ = fs::remove_dir_all(&base);
 }

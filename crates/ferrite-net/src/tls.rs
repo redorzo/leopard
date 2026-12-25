@@ -36,6 +36,14 @@ pub fn transport_config() -> TransportConfig {
     t.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW));
     t.send_window(64 * 1024 * 1024);
+    // Découverte du MTU jusqu'aux « jumbo frames » (9000 octets, moins les
+    // en-têtes IPv6/UDP) : sur un réseau 10 GbE en jumbo ou un pont Thunderbolt,
+    // 6× moins de paquets à traiter — le traitement par paquet est le principal
+    // coût CPU de QUIC. Sur un réseau classique (1500), les sondes échouent
+    // simplement et on reste à ~1450 octets.
+    let mut mtu = quinn::MtuDiscoveryConfig::default();
+    mtu.upper_bound(8952);
+    t.mtu_discovery_config(Some(mtu));
     t.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
     t.keep_alive_interval(Some(Duration::from_secs(15)));
     // BBR : ne s'effondre pas au premier paquet perdu (Wi-Fi, 4G, longue distance).
@@ -171,13 +179,21 @@ fn runtime() -> Result<Arc<dyn quinn::Runtime>> {
     quinn::default_runtime().context("aucun runtime async disponible")
 }
 
+/// Accepte des paquets jusqu'aux « jumbo frames » : sinon le pair plafonne sa
+/// découverte du MTU à 1472 octets, quel que soit le réseau.
+fn endpoint_config() -> EndpointConfig {
+    let mut c = EndpointConfig::default();
+    let _ = c.max_udp_payload_size(8952);
+    c
+}
+
 pub fn server_endpoint(addr: SocketAddr, cfg: quinn::ServerConfig) -> Result<Endpoint> {
     let sock = bind_udp(addr).with_context(|| format!("impossible d'écouter sur {addr}"))?;
-    Ok(Endpoint::new(EndpointConfig::default(), Some(cfg), sock, runtime()?)?)
+    Ok(Endpoint::new(endpoint_config(), Some(cfg), sock, runtime()?)?)
 }
 
 pub fn client_endpoint(remote: SocketAddr) -> Result<Endpoint> {
     let local: SocketAddr = if remote.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let sock = bind_udp(local)?;
-    Ok(Endpoint::new(EndpointConfig::default(), None, sock, runtime()?)?)
+    Ok(Endpoint::new(endpoint_config(), None, sock, runtime()?)?)
 }

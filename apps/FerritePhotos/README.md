@@ -41,7 +41,9 @@ cargo build --release -p ferrite-server
 
 Pour un accès depuis l'extérieur, redirige le port **UDP 7744** de ta box vers ce serveur. Seul QUIC est exposé : pas de SMB, pas de HTTP.
 
-Miniatures : sur macOS, le serveur utilise `sips` et `qlmanage` (déjà installés). Sur Linux, installe `ffmpeg`. Elles sont mises en cache dans le dossier du serveur, plafonné à 5 Go par défaut. Les plus anciennes sont supprimées au-delà : règle `thumb_cache_mb` dans `config.toml`.
+Miniatures : sur macOS, le serveur utilise `sips` et `qlmanage` (déjà installés). Sur Linux, installe ImageMagick et `ffmpeg` (`sudo apt install imagemagick ffmpeg`) : ImageMagick pour les photos (JPEG, HEIC d'iPhone, PNG, WebP, GIF, TIFF, AVIF, et l'aperçu intégré aux RAW DNG, CR2, NEF, ARW, RW2 et RAF), `ffmpeg` pour les vidéos et les vignettes intégrées aux HEIC. Le `ffmpeg` des distributions courantes ne lit pas le HEIC. Elles sont mises en cache dans le dossier du serveur, plafonné à 5 Go par défaut. Les plus anciennes sont supprimées au-delà : règle `thumb_cache_mb` dans `config.toml`.
+
+Dès son démarrage, le serveur indexe les photos et vidéos de chaque partage, puis prépare leurs miniatures, des plus récentes aux plus anciennes. Il fait de même dès que l'app affiche un dossier. Ce travail tourne en tâche de fond, à basse priorité (processeur et disque), et ne passe jamais devant une demande de l'app. Mesuré sur un NAS à disques durs avec 52 000 photos et vidéos : index prêt en 1 min 30 s, puis la liste complète arrive en moins d'une seconde et chaque miniature en un aller-retour réseau. Pour désactiver la préparation au démarrage : `prepare_on_start = false` dans `config.toml`.
 
 ## 2. Compiler l'app
 

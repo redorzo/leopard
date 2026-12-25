@@ -6,12 +6,16 @@
 //! - type 1 : bloc de données brut ;
 //! - type 2 : bloc de données compressé zstd (taille décompressée bornée).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use bytes::Bytes;
+use std::collections::VecDeque;
+use std::time::Duration;
 use ferrite_core::Entry;
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v2 : droit d'exécution transmis (`Write.exec`, `ReadStart.exec`).
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const ALPN: &[u8] = b"ferrite/1";
 pub const DEFAULT_PORT: u16 = 7744;
 /// Taille d'un bloc de données (avant compression).
@@ -71,7 +75,9 @@ pub enum Msg {
     Stat { share: String, path: String },
     Walk { share: String, path: String },
     Read { share: String, path: String, offset: u64, compress: bool },
-    Write { share: String, path: String, size: u64, mtime: Option<i64>, resume: bool, mode: WriteMode },
+    /// `exec` : le fichier est exécutable (script, binaire) ; le serveur
+    /// ajoute le droit d'exécution là où la lecture est permise.
+    Write { share: String, path: String, size: u64, mtime: Option<i64>, resume: bool, mode: WriteMode, exec: bool },
     WriteDone { hash: [u8; 32], bytes: u64 },
     Mkdir { share: String, path: String },
     Remove { share: String, path: String },
@@ -82,7 +88,7 @@ pub enum Msg {
     Entries { entries: Vec<Entry>, done: bool },
     StatResult(Entry),
     /// `offset` : position réelle de départ (0 si la reprise demandée était invalide).
-    ReadStart { size: u64, mtime: Option<i64>, offset: u64 },
+    ReadStart { size: u64, mtime: Option<i64>, offset: u64, exec: bool },
     ReadDone { hash: [u8; 32], bytes: u64 },
     WriteReady { offset: u64 },
     Ok,
@@ -189,6 +195,89 @@ pub async fn read_frame(r: &mut RecvStream, buf: &mut Vec<u8>) -> Result<Option<
     }
     r.read_exact(&mut buf[..len]).await?;
     Ok(Some((hdr[4], len)))
+}
+
+/// Lecteur de trames rapide, pour les boucles de transfert.
+///
+/// `RecvStream::read` verrouille la connexion QUIC à chaque appel, soit en
+/// pratique une fois par paquet (~1,4 Ko) : pour 1 Go, ~750 000 prises de verrou
+/// en concurrence avec la tâche qui déchiffre les paquets entrants, et le
+/// récepteur devient le goulot (l'émetteur se retrouve bloqué par le contrôle de
+/// flux). `read_chunks` récupère jusqu'à 32 morceaux d'un coup sous un seul
+/// verrou, sans copie intermédiaire.
+///
+/// `idle` (côté serveur) : délai maximal sans aucune donnée reçue. Le tampon
+/// grandit au rythme des données réellement reçues : annoncer une trame de
+/// 4 Mio sans l'envoyer ne fait rien allouer d'avance.
+pub struct FrameReader {
+    pending: VecDeque<Bytes>,
+    idle: Option<Duration>,
+}
+
+impl FrameReader {
+    pub fn new(idle: Option<Duration>) -> Self {
+        FrameReader { pending: VecDeque::new(), idle }
+    }
+
+    /// Récupère de nouveaux morceaux ; `false` en fin de flux.
+    async fn fill(&mut self, r: &mut RecvStream) -> Result<bool> {
+        let mut bufs: [Bytes; 32] = std::array::from_fn(|_| Bytes::new());
+        let read = r.read_chunks(&mut bufs);
+        let got = match self.idle {
+            Some(d) => tokio::time::timeout(d, read).await.map_err(|_| anyhow!("délai d'inactivité dépassé"))??,
+            None => read.await?,
+        };
+        match got {
+            Some(n) => {
+                self.pending.extend(bufs.into_iter().take(n));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Ajoute exactement `len` octets du flux à `out`. `Ok(false)` si le flux se
+    /// termine avant le premier octet et que `eof_ok` est vrai.
+    async fn take(&mut self, r: &mut RecvStream, out: &mut Vec<u8>, len: usize, eof_ok: bool) -> Result<bool> {
+        let mut left = len;
+        while left > 0 {
+            let Some(front) = self.pending.front_mut() else {
+                if !self.fill(r).await? {
+                    if eof_ok && left == len {
+                        return Ok(false);
+                    }
+                    bail!("flux tronqué");
+                }
+                continue;
+            };
+            let n = front.len().min(left);
+            out.extend_from_slice(&front[..n]);
+            if n == front.len() {
+                self.pending.pop_front();
+            } else {
+                let _ = front.split_to(n);
+            }
+            left -= n;
+        }
+        Ok(true)
+    }
+
+    /// Lit une trame d'au plus `max` octets : `None` si le flux s'est terminé
+    /// proprement entre deux trames, sinon son type ; la charge occupe alors
+    /// exactement `buf`.
+    pub async fn read_frame(&mut self, r: &mut RecvStream, buf: &mut Vec<u8>, max: usize) -> Result<Option<u8>> {
+        let mut hdr = Vec::with_capacity(5);
+        if !self.take(r, &mut hdr, 5, true).await? {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if len > max.min(MAX_FRAME) {
+            bail!("trame trop grande ({len} octets)");
+        }
+        buf.clear();
+        self.take(r, buf, len, false).await?;
+        Ok(Some(hdr[4]))
+    }
 }
 
 /// Lit le prochain message de contrôle (erreur si fin de flux ou données).

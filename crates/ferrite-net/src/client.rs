@@ -3,7 +3,7 @@
 use crate::crypto::{self, Fingerprint, Identity};
 use crate::link::with_default_port;
 use crate::pipe::{self, ReadItem};
-use crate::proto::{self, EXPORTER_LABEL, ErrorCode, MediaItem, Msg, PROTOCOL_VERSION, RemoteError, ShareInfo, WriteMode, kind};
+use crate::proto::{self, CHUNK_SIZE, EXPORTER_LABEL, ErrorCode, MediaItem, Msg, PROTOCOL_VERSION, RemoteError, ShareInfo, WriteMode, kind};
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use ferrite_core::{Entry, PART_SUFFIX, Progress, entry::{system_time_to_unix, unix_to_system_time}};
@@ -105,6 +105,11 @@ impl Client {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    /// Statistiques QUIC de la connexion (paquets, octets, pertes, ACK…).
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.conn.stats()
     }
 
     pub fn close(&self) {
@@ -249,8 +254,8 @@ impl Client {
         proto::write_msg(&mut send, &Msg::Read { share: share.into(), path: remote.into(), offset: want_offset, compress })
             .await?;
         send.finish()?;
-        let (size, mtime, offset) = match proto::check(proto::read_msg(&mut recv).await?)? {
-            Msg::ReadStart { size, mtime, offset } => (size, mtime, offset),
+        let (size, mtime, offset, exec) = match proto::check(proto::read_msg(&mut recv).await?)? {
+            Msg::ReadStart { size, mtime, offset, exec } => (size, mtime, offset, exec),
             other => bail!("réponse inattendue : {other:?}"),
         };
         if offset > size || offset > want_offset {
@@ -261,23 +266,28 @@ impl Client {
         // Sans reprise prévue, le partiel disparaît sur tout échec (erreur,
         // annulation, futur abandonné) : pas de fichier caché de 50 Go oublié.
         let mut guard = PartGuard { path: part.clone(), armed: !resume };
-        file.set_len(offset)?;
+        // Tronquer seulement si nécessaire : sous Linux, ext4 force l'écriture
+        // sur disque à la fermeture de tout fichier tronqué à 0 puis réécrit
+        // (`auto_da_alloc`), soit ~15 ms par petit fichier.
+        if file.metadata()?.len() != offset {
+            file.set_len(offset)?;
+        }
         progress.add_bytes(offset);
         let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), Some(progress.clone()));
 
         let mut cancel = Canceller::new(progress);
-        let mut buf = Vec::new();
+        let mut frames = proto::FrameReader::new(None);
+        let mut buf = Vec::with_capacity(CHUNK_SIZE + 64);
         let outcome: Result<([u8; 32], u64)> = async {
             loop {
-                match cancel.run(proto::read_frame(&mut recv, &mut buf)).await? {
+                match cancel.run(frames.read_frame(&mut recv, &mut buf, proto::MAX_FRAME)).await? {
                     None => bail!("flux terminé prématurément"),
-                    Some((kind::MSG, len)) => match proto::check(proto::decode(&buf[..len])?)? {
+                    Some(kind::MSG) => match proto::check(proto::decode(&buf)?)? {
                         Msg::ReadDone { hash, bytes } => return Ok((hash, bytes)),
                         other => bail!("réponse inattendue : {other:?}"),
                     },
-                    Some((k, len)) => {
-                        let mut data = std::mem::take(&mut buf);
-                        data.truncate(len);
+                    Some(k) => {
+                        let data = std::mem::replace(&mut buf, Vec::with_capacity(CHUNK_SIZE + 64));
                         cancel
                             .run(async { tx.send((k, data)).await.map_err(|_| anyhow!("écriture locale interrompue")) })
                             .await?;
@@ -304,9 +314,14 @@ impl Client {
         };
         let w = written.with_context(|| format!("écriture de {}", dest.display()))?;
         if w.hash != hash || w.bytes != bytes || offset + bytes != size {
-            // Contenu faux : inutile de le garder pour une reprise.
+            // Contenu faux : inutile de le garder pour une reprise. Les octets
+            // comptés sont retirés : l'appelant peut relancer depuis zéro.
             guard.armed = true;
+            progress.sub_bytes(offset + w.bytes);
             return Err(RemoteError { code: ErrorCode::Integrity, message: "somme de contrôle BLAKE3 invalide".into() }.into());
+        }
+        if exec {
+            let _ = pipe::add_exec(&w.file);
         }
         if let Some(m) = mtime {
             let _ = w.file.set_modified(unix_to_system_time(m));
@@ -334,17 +349,29 @@ impl Client {
         let md = file.metadata()?;
         let size = md.len();
         let mtime = md.modified().ok().map(system_time_to_unix);
+        let exec = pipe::is_exec(&md);
         let (mut send, mut recv) = self.conn.open_bi().await?;
         proto::write_msg(
             &mut send,
-            &Msg::Write { share: share.into(), path: remote.into(), size, mtime, resume, mode },
+            &Msg::Write { share: share.into(), path: remote.into(), size, mtime, resume, mode, exec },
         )
         .await?;
-        let offset = match proto::check(proto::read_msg(&mut recv).await?)? {
-            Msg::WriteReady { offset } if offset <= size => offset,
-            other => bail!("réponse inattendue : {other:?}"),
+        // Sans reprise, le serveur commence forcément à 0 : les données partent
+        // tout de suite, sans attendre `WriteReady` (un aller-retour réseau de
+        // gagné par fichier — décisif pour des milliers de petits fichiers sur
+        // Internet). Le serveur les trouve dans le flux une fois prêt ; s'il
+        // refuse, il ferme le flux et sa réponse d'erreur est lue plus bas.
+        let eager = !resume;
+        let offset = if eager {
+            0
+        } else {
+            match proto::check(proto::read_msg(&mut recv).await?)? {
+                Msg::WriteReady { offset } if offset <= size => offset,
+                other => bail!("réponse inattendue : {other:?}"),
+            }
         };
         progress.add_bytes(offset);
+        let mut counted = offset;
         let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
 
         let mut cancel = Canceller::new(progress);
@@ -354,15 +381,11 @@ impl Client {
                     Some(Ok(ReadItem::Chunk { kind, data, raw_len })) => {
                         cancel.run(proto::write_frame(&mut send, kind, &data)).await?;
                         progress.add_bytes(raw_len as u64);
+                        counted += raw_len as u64;
                     }
                     Some(Ok(ReadItem::End { hash, bytes })) => {
                         cancel.run(proto::write_msg(&mut send, &Msg::WriteDone { hash, bytes })).await?;
                         send.finish()?;
-                        // Attendre que le serveur ait reçu toutes les données avant de
-                        // chronométrer sa réponse : le tampon d'envoi peut contenir des
-                        // dizaines de Mo sur une liaison lente (un serveur disparu est
-                        // détecté par le délai d'inactivité QUIC).
-                        cancel.run(async { send.stopped().await.map(|_| ()).map_err(anyhow::Error::from) }).await?;
                         return Ok(());
                     }
                     Some(Err(e)) => return Err(anyhow!(e).context(format!("lecture de {}", local.display()))),
@@ -375,18 +398,49 @@ impl Client {
             let _ = send.reset(0u32.into());
         }
 
-        // Même en cas d'échec d'envoi, la réponse du serveur explique souvent pourquoi.
-        // Une fois tout reçu, le serveur n'a plus qu'à finir d'écrire et vérifier.
-        let wait = Duration::from_secs(if sent.is_ok() { 120 } else { 2 });
-        let reply = cancel.run(async { Ok(tokio::time::timeout(wait, proto::read_msg(&mut recv)).await) }).await?;
-        match (sent, reply) {
-            (_, Ok(Ok(Msg::Error { code, message }))) => Err(RemoteError { code, message }.into()),
-            (Ok(()), Ok(Ok(Msg::Ok))) => Ok(()),
-            (Ok(()), Ok(Ok(other))) => bail!("réponse inattendue : {other:?}"),
-            (Ok(()), Ok(Err(e))) => Err(e),
-            (Ok(()), Err(_)) => bail!("le serveur n'a pas confirmé l'écriture"),
+        // Réponse(s) du serveur : `WriteReady` d'abord en envoi direct, puis `Ok`
+        // ou une erreur (qui explique souvent un échec d'envoi).
+        let replies = async {
+            if eager {
+                match proto::read_msg(&mut recv).await? {
+                    Msg::WriteReady { offset: 0 } => {}
+                    Msg::Error { code, message } => return Ok(Msg::Error { code, message }),
+                    other => bail!("réponse inattendue : {other:?}"),
+                }
+            }
+            proto::read_msg(&mut recv).await
+        };
+        let reply = cancel
+            .run(async {
+                Ok(if sent.is_ok() {
+                    // Pas de délai tant que des données attendent d'être acquittées (le
+                    // tampon d'envoi peut contenir des dizaines de Mo sur une liaison
+                    // lente ; un serveur disparu est détecté par le délai d'inactivité
+                    // QUIC), puis 120 s pour finir d'écrire et vérifier.
+                    let mut replies = std::pin::pin!(replies);
+                    tokio::select! {
+                        r = &mut replies => Ok(r),
+                        _ = send.stopped() => tokio::time::timeout(Duration::from_secs(120), &mut replies).await,
+                    }
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), replies).await
+                })
+            })
+            .await;
+        let result = match (sent, reply) {
+            (_, Ok(Ok(Ok(Msg::Error { code, message })))) => Err(RemoteError { code, message }.into()),
+            (Ok(()), Ok(Ok(Ok(Msg::Ok)))) => Ok(()),
+            (Ok(()), Ok(Ok(Ok(other)))) => Err(anyhow!("réponse inattendue : {other:?}")),
+            (Ok(()), Ok(Ok(Err(e)))) => Err(e),
+            (Ok(()), Ok(Err(_))) => Err(anyhow!("le serveur n'a pas confirmé l'écriture")),
+            (_, Err(e)) => Err(e),
             (Err(e), _) => Err(e),
+        };
+        if result.is_err() {
+            // Fichier non écrit : ses octets ne comptent pas (une relance les recomptera).
+            progress.sub_bytes(counted);
         }
+        result
     }
 }
 

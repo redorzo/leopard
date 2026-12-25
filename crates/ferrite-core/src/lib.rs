@@ -11,6 +11,7 @@ pub mod copy;
 pub mod entry;
 pub mod list;
 pub mod progress;
+pub mod sparse;
 pub mod util;
 
 pub use entry::{Entry, EntryKind};

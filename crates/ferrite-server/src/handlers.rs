@@ -203,7 +203,7 @@ async fn dispatch(
     recv: &mut RecvStream,
     user: &UserView,
     session: &Session,
-    state: &State,
+    state: &Arc<State>,
 ) -> HResult<()> {
     match req {
         Msg::Shares => {
@@ -252,18 +252,18 @@ async fn dispatch(
             let rel = paths::sanitize(&path)?;
             let _permit = heavy(state)?;
             let dir = sh.dir.clone();
-            let (file, size, mtime) = blocking(move || {
-                let f = dir.open(&rel)?;
+            let (file, size, mtime, exec) = blocking(move || {
+                let f = dir.open(&rel)?.into_std();
                 let md = f.metadata()?;
                 if md.is_dir() {
                     return Err(herr(ErrorCode::BadRequest, "c'est un dossier"));
                 }
-                let mtime = md.modified().ok().map(|t| system_time_to_unix(t.into_std()));
-                Ok((f.into_std(), md.len(), mtime))
+                let mtime = md.modified().ok().map(system_time_to_unix);
+                Ok((f, md.len(), mtime, pipe::is_exec(&md)))
             })
             .await?;
             let offset = if offset > size { 0 } else { offset };
-            wire::write_msg(send, &Msg::ReadStart { size, mtime, offset }).await?;
+            wire::write_msg(send, &Msg::ReadStart { size, mtime, offset, exec }).await?;
             // Si le client cesse de lire, l'écriture expire : `rx` est abandonné
             // et le thread de lecture s'arrête de lui-même.
             let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
@@ -284,12 +284,12 @@ async fn dispatch(
                 }
             }
         }
-        Msg::Write { share: s, path, size, mtime, resume, mode } => {
+        Msg::Write { share: s, path, size, mtime, resume, mode, exec } => {
             let sh = share(state, user, &s, true)?;
             audit(session, "write", &s, &path);
             let rel = paths::sanitize_target(&path)?;
             let _permit = heavy(state)?;
-            let req = WriteReq { rel, size, mtime, resume, mode };
+            let req = WriteReq { rel, size, mtime, resume, mode, exec };
             handle_write(state, session, sh, &s, req, send, recv).await?;
         }
         Msg::Mkdir { share: s, path } => {
@@ -330,10 +330,12 @@ async fn dispatch(
             let _permit = heavy(state)?;
             let (dir, cache, name) = (sh.dir.clone(), state.media.clone(), s.clone());
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<MediaItem>>(4);
-            let walker = tokio::task::spawn_blocking(move || media_walk(&dir, &rel, &name, &cache, &tx));
+            let walker = tokio::task::spawn_blocking(move || media_walk(&dir, &rel, &name, &cache, &META_POOL, |items| tx.blocking_send(items).is_ok()));
             let mut batch = Batcher::new(LIST_BUDGET, media_cost);
+            let mut listed: Vec<MediaItem> = Vec::new();
             while let Some(chunk) = rx.recv().await {
                 for it in chunk {
+                    listed.push(it.clone());
                     if let Some(out) = batch.push(it) {
                         wire::write_msg(send, &Msg::MediaEntries { items: out, done: false }).await?;
                     }
@@ -343,6 +345,10 @@ async fn dispatch(
             wire::write_msg(send, &Msg::MediaEntries { items: batch.take(), done: true }).await?;
             let cache = state.media.clone();
             tokio::task::spawn_blocking(move || cache.save());
+            // Le client va afficher ces photos : leurs miniatures se préparent
+            // dès maintenant, en tâche de fond et sans jamais passer devant
+            // une demande de l'app.
+            warm_thumbnails(state.clone(), s, rel_dir(&path)?, listed);
         }
         Msg::Thumb { share: s, path, max } => {
             let sh = share(state, user, &s, false)?;
@@ -351,7 +357,7 @@ async fn dispatch(
             // Pas de place « lourde » ici : l'attente est asynchrone et les
             // générations sont déjà plafonnées par `thumbs.sem`.
             // Tailles normalisées : le cache ne peut pas grossir à coups de variantes.
-            let bytes = thumbnail(sh, &s, rel, kind, media::round_thumb_size(max), state).await?;
+            let bytes = thumbnail(sh, &s, rel, kind, media::round_thumb_size(max), state, false).await?;
             wire::write_msg(send, &Msg::ThumbData { mime: "image/jpeg".into(), len: bytes.len() as u64 }).await?;
             wire::write_frame(send, kind::RAW, &bytes).await?;
         }
@@ -379,7 +385,19 @@ async fn read_cached(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Miniature servie depuis le cache, ou générée une fois pour toutes.
-async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::MediaKind, max: u32, state: &State) -> HResult<Vec<u8>> {
+///
+/// `background` : préparation d'avance. Elle ne lit pas l'image déjà en cache
+/// (renvoie un vecteur vide) et ne prend une place de génération que si une
+/// est libre : une demande de l'app ne l'attend jamais.
+async fn thumbnail(
+    sh: &Share,
+    share_name: &str,
+    rel: PathBuf,
+    kind: proto::MediaKind,
+    max: u32,
+    state: &State,
+    background: bool,
+) -> HResult<Vec<u8>> {
     // Ouverture dans le bac à sable : c'est ce descripteur, et lui seul, que
     // verront les outils externes (jamais un chemin du partage).
     let dir = sh.dir.clone();
@@ -397,13 +415,47 @@ async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::Medi
         .to_hex()
         .to_string();
     let cached = state.thumbs.cache_path(&key);
-    if let Some(b) = read_cached(&cached).await {
+    let unsupported = || herr(ErrorCode::Unsupported, "miniature impossible pour ce fichier");
+    if background {
+        if cached.exists() {
+            return Ok(Vec::new());
+        }
+    } else if let Some(b) = read_cached(&cached).await {
         return Ok(b);
     }
-    let _permit = state.thumbs.sem.acquire().await.map_err(|_| herr(ErrorCode::Busy, "occupé"))?;
-    if let Some(b) = read_cached(&cached).await {
-        return Ok(b); // générée entre-temps par une autre requête
+    if state.thumbs.failed.lock().unwrap().contains(&key) {
+        return Err(unsupported());
     }
+    // Une seule génération par miniature : une demande identique en cours
+    // (l'app et la préparation d'avance, deux appareils…) est attendue.
+    let (_one, _permit);
+    if background {
+        // Place libre seulement, et aucun verrou tenu pendant l'attente ; si
+        // cette miniature est déjà en cours ailleurs, rien à faire.
+        let permit = loop {
+            match state.thumbs.sem.try_acquire() {
+                Ok(p) => break p,
+                Err(tokio::sync::TryAcquireError::Closed) => return Err(herr(ErrorCode::Busy, "occupé")),
+                Err(tokio::sync::TryAcquireError::NoPermits) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        };
+        let Ok(guard) = state.thumbs.lock_for(&key).try_lock() else { return Ok(Vec::new()) };
+        if cached.exists() || state.thumbs.failed.lock().unwrap().contains(&key) {
+            return Ok(Vec::new());
+        }
+        (_one, _permit) = (guard, permit);
+    } else {
+        let guard = state.thumbs.lock_for(&key).lock().await;
+        if state.thumbs.failed.lock().unwrap().contains(&key) {
+            return Err(unsupported());
+        }
+        if let Some(b) = read_cached(&cached).await {
+            return Ok(b); // produite pendant l'attente
+        }
+        let permit = state.thumbs.sem.acquire().await.map_err(|_| herr(ErrorCode::Busy, "occupé"))?;
+        (_one, _permit) = (guard, permit);
+    }
+
     let parent = cached.parent().map(Path::to_path_buf).unwrap_or_default();
     tokio::fs::create_dir_all(&parent).await?;
     let tmp = parent.join(format!("{key}.{}.part.jpg", ferrite_net::crypto::b64(&ferrite_net::crypto::random_bytes::<6>())));
@@ -411,6 +463,10 @@ async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::Medi
     let res = media::generate(file, &ext, kind, max, &tmp, &state.thumbs.work_dir()).await;
     if let Err(e) = res {
         let _ = tokio::fs::remove_file(&tmp).await;
+        let mut failed = state.thumbs.failed.lock().unwrap();
+        if failed.len() < 100_000 {
+            failed.insert(key);
+        }
         return Err(herr(ErrorCode::Unsupported, format!("miniature impossible : {e:#}")));
     }
     let bytes = tokio::fs::read(&tmp).await?;
@@ -420,6 +476,86 @@ async fn thumbnail(sh: &Share, share_name: &str, rel: PathBuf, kind: proto::Medi
     }
     tokio::fs::rename(&tmp, &cached).await?;
     Ok(bytes)
+}
+
+/// Dossier demandé, relatif au partage (vide pour la racine).
+fn rel_dir(path: &str) -> HResult<PathBuf> {
+    let p = paths::sanitize(path)?;
+    Ok(if p.as_os_str() == "." { PathBuf::new() } else { p })
+}
+
+/// Tailles préparées d'avance : la grille pour toutes les photos, le fil pour
+/// les plus récentes (celles qu'on voit en premier en ouvrant l'app).
+const WARM_GRID: u32 = 256;
+const WARM_FEED: u32 = 1080;
+const WARM_FEED_COUNT: usize = 500;
+
+/// Prépare en tâche de fond les miniatures des éléments listés, des plus
+/// récents aux plus anciens. Une seule préparation à la fois par dossier ; les
+/// générations d'avance n'occupent qu'une partie des places (voir `Thumbs`).
+fn warm_thumbnails(state: Arc<State>, share_name: String, base: PathBuf, items: Vec<MediaItem>) {
+    if items.is_empty() {
+        return;
+    }
+    let key = format!("{share_name}\0{}", base.display());
+    if !state.thumbs.warming.lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut items = items;
+        items.sort_by_key(|it| std::cmp::Reverse(it.taken.or(it.mtime)));
+        let jobs: Vec<(usize, u32)> = (0..items.len().min(WARM_FEED_COUNT))
+            .flat_map(|i| [(i, WARM_GRID), (i, WARM_FEED)])
+            .chain((WARM_FEED_COUNT..items.len()).map(|i| (i, WARM_GRID)))
+            .collect();
+        let items = Arc::new(items);
+        let mut set = tokio::task::JoinSet::new();
+        for (i, size) in jobs {
+            let Ok(permit) = state.thumbs.background.clone().acquire_owned().await else { break };
+            let (state, items, share_name, base) = (state.clone(), items.clone(), share_name.clone(), base.clone());
+            set.spawn(async move {
+                let _permit = permit;
+                // Partage retiré de la configuration entre-temps : rien à faire.
+                let Some(sh) = state.shares.get(&share_name) else { return };
+                let it = &items[i];
+                let _ = thumbnail(sh, &share_name, base.join(&it.path), it.kind, size, &state, true).await;
+            });
+            while set.try_join_next().is_some() {}
+        }
+        while set.join_next().await.is_some() {}
+        state.thumbs.warming.lock().unwrap().remove(&key);
+    });
+}
+
+/// Index des médias d'un partage entier, construit en tâche de fond au
+/// démarrage du serveur : à la première ouverture de l'app, la liste sort de
+/// l'index (moins d'une seconde) au lieu de lire chaque photo (une à deux
+/// minutes pour 25 000 photos sur disque dur). Puis les miniatures se
+/// préparent, comme après une liste demandée par l'app.
+pub fn prepare_share(state: &Arc<State>, name: &str) -> Option<usize> {
+    let sh = state.shares.get(name)?;
+    // Fils dédiés, à basse priorité (processeur et disque) : le serveur
+    // répond normalement pendant ce temps.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(16)
+        .thread_name(|i| format!("index-{i}"))
+        .start_handler(|_| crate::media::lower_thread_priority())
+        .build()
+        .ok()?;
+    let mut items: Vec<MediaItem> = Vec::new();
+    let res = media_walk(&sh.dir, Path::new("."), name, &state.media, &pool, |batch| {
+        items.extend(batch);
+        true
+    });
+    if res.is_err() {
+        return None;
+    }
+    state.media.save();
+    let n = items.len();
+    let rt = tokio::runtime::Handle::current();
+    let _guard = rt.enter();
+    warm_thumbnails(state.clone(), name.to_string(), PathBuf::new(), items);
+    Some(n)
 }
 
 fn norm(p: &Path) -> String {
@@ -432,23 +568,34 @@ fn norm(p: &Path) -> String {
 
 /// Parcours récursif des médias, métadonnées lues en parallèle et mises en
 /// cache. Un parcours mené à son terme retire de l'index les fichiers disparus.
-fn media_walk(
-    dir: &Dir,
-    root: &Path,
-    share: &str,
-    cache: &MediaCache,
-    tx: &tokio::sync::mpsc::Sender<Vec<MediaItem>>,
-) -> HResult<()> {
+/// Fils de lecture des métadonnées (lectures disque, peu de calcul) : sur
+/// disque dur, plus de lectures en file d'attente, c'est moins de temps perdu
+/// en déplacements de la tête.
+static META_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new().num_threads(32).thread_name(|i| format!("meta-{i}")).build().expect("fils de lecture des métadonnées")
+});
+
+/// Parcours récursif des médias, métadonnées lues en parallèle et mises en
+/// cache. Un parcours mené à son terme retire de l'index les fichiers disparus.
+///
+/// 1. Parcours des dossiers : les médias déjà indexés (taille et date
+///    inchangées) sont envoyés aussitôt, sans lire le fichier.
+/// 2. Les autres sont lus dans une seule file triée par inode, que tous les
+///    fils consomment dans l'ordre : la tête du disque balaie le disque d'un
+///    bout à l'autre au lieu de sauter d'une zone à l'autre. Mesuré sur un NAS
+///    à disques durs, 24 000 photos : 154 s avant, moins d'une minute ainsi.
+fn media_walk(dir: &Dir, root: &Path, share: &str, cache: &MediaCache, pool: &rayon::ThreadPool, mut emit: impl FnMut(Vec<MediaItem>) -> bool) -> HResult<()> {
     let mut seen: HashSet<String> = HashSet::new();
+    let mut todo = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((abs, prefix)) = stack.pop() {
-        let entries = match list_rel(dir, &abs) {
+        let entries = match list_rel_ino(dir, &abs) {
             Ok(e) => e,
             Err(e) if prefix.is_empty() => return Err(e.into()),
             Err(_) => continue,
         };
-        let mut todo = Vec::new();
-        for e in entries {
+        let mut ready = Vec::new();
+        for (e, ino) in entries {
             // Fichiers cachés, ._ AppleDouble, @eaDir (Synology)… ignorés.
             if e.hidden || e.name.starts_with('@') || e.name.starts_with("._") {
                 continue;
@@ -457,28 +604,59 @@ fn media_walk(
             match e.kind {
                 EntryKind::Dir => stack.push((abs.join(&e.name), rel_name)),
                 EntryKind::File => {
-                    if let Some(k) = media_kind(&e.name) {
-                        let file = abs.join(&e.name);
-                        todo.push((MediaCache::key(share, &norm(&file)), file, rel_name, k, e.size, e.mtime));
+                    let Some(k) = media_kind(&e.name) else { continue };
+                    let file = abs.join(&e.name);
+                    let key = MediaCache::key(share, &norm(&file));
+                    seen.insert(key.clone());
+                    match cache.get(&key, e.size, e.mtime) {
+                        Some(meta) => ready.push(meta.into_item(rel_name, k, e.size, e.mtime)),
+                        None => todo.push((ino, key, file, rel_name, k, e.size, e.mtime)),
                     }
                 }
                 _ => {}
             }
         }
-        let items: Vec<MediaItem> = todo
-            .par_iter()
-            .map(|(key, file, rel_name, k, size, mtime)| {
-                let meta = cache.get(key, *size, *mtime).unwrap_or_else(|| {
-                    let m = dir.open(file).map(|f| read_meta(f.into_std(), *k)).unwrap_or_default();
-                    cache.put(key.clone(), *size, *mtime, m.clone());
-                    m
-                });
-                meta.into_item(rel_name.clone(), *k, *size, *mtime)
-            })
-            .collect();
-        seen.extend(todo.into_iter().map(|t| t.0));
-        if !items.is_empty() && tx.blocking_send(items).is_err() {
+        if !ready.is_empty() && !emit(ready) {
             return Ok(()); // client parti : parcours incomplet, rien n'est retiré
+        }
+    }
+    if !todo.is_empty() {
+        let (t, n) = (std::time::Instant::now(), todo.len());
+        todo.sort_unstable_by_key(|t| t.0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel::<MediaItem>();
+        let mut alive = true;
+        std::thread::scope(|s| {
+            let stop = &stop;
+            s.spawn(move || {
+                pool.install(|| {
+                    todo.into_iter().par_bridge().for_each_with(tx, |tx, (_, key, file, rel, k, size, mtime)| {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let meta = dir.open(&file).map(|f| read_meta(f.into_std(), k)).unwrap_or_default();
+                        cache.put(key, size, mtime, meta.clone());
+                        let _ = tx.send(meta.into_item(rel, k, size, mtime));
+                    });
+                });
+            });
+            let mut batch = Vec::with_capacity(512);
+            for it in rx {
+                batch.push(it);
+                if batch.len() == 512 && alive && !emit(std::mem::take(&mut batch)) {
+                    alive = false;
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if alive && !batch.is_empty() && !emit(batch) {
+                alive = false;
+            }
+        });
+        if n >= 1000 {
+            info!("partage « {share} » : métadonnées de {n} médias lues en {:.1} s", t.elapsed().as_secs_f64());
+        }
+        if !alive {
+            return Ok(());
         }
     }
     cache.prune(share, &norm(root), &seen);
@@ -491,6 +669,7 @@ struct WriteReq {
     mtime: Option<i64>,
     resume: bool,
     mode: WriteMode,
+    exec: bool,
 }
 
 /// Sépare un chemin assaini en (dossier parent, nom d'un seul composant).
@@ -534,7 +713,12 @@ fn open_part(pdir: &Dir, part: &Path, resume: bool, size: u64) -> HResult<(std::
         if same && md.nlink() == 1 {
             let existing = md.len();
             let offset = if resume && existing <= size { existing } else { 0 };
-            f.set_len(offset)?;
+            // Jamais de troncature inutile : ext4 (`auto_da_alloc`) force
+            // l'écriture sur disque à la fermeture d'un fichier tronqué à 0
+            // puis réécrit, ~15 ms par petit fichier reçu.
+            if existing != offset {
+                f.set_len(offset)?;
+            }
             return Ok((f, offset));
         }
     }
@@ -585,7 +769,7 @@ async fn handle_write(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> HResult<()> {
-    let WriteReq { rel, size, mtime, resume, mode } = req;
+    let WriteReq { rel, size, mtime, resume, mode, exec } = req;
     let (parent, name) = split(&rel)?;
     // Même règle de nommage que le client (nom court par condensé si trop long).
     let part = part_path(&name);
@@ -607,9 +791,12 @@ async fn handle_write(
     wire::write_msg(send, &Msg::WriteReady { offset }).await?;
 
     let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), None);
+    // Lecture par lots de paquets (voir `FrameReader`), avec le même délai
+    // d'inactivité que le reste du serveur.
+    let mut frames = proto::FrameReader::new(Some(wire::IDLE));
     let mut buf = Vec::new();
     let done = loop {
-        match wire::read_frame(recv, &mut buf, MAX_FRAME).await {
+        match frames.read_frame(recv, &mut buf, MAX_FRAME).await {
             Ok(Some(kind::MSG)) => match proto::decode(&buf) {
                 Ok(Msg::WriteDone { hash, bytes }) => break Ok((hash, bytes)),
                 _ => break Err(herr(ErrorCode::BadRequest, "WriteDone attendu")),
@@ -647,6 +834,9 @@ async fn handle_write(
         if w.hash != expected.0 || w.bytes != expected.1 || offset + w.bytes != size {
             let _ = pdir.remove_file(&part);
             return Err(herr(ErrorCode::Integrity, "somme de contrôle BLAKE3 invalide : fichier rejeté"));
+        }
+        if exec {
+            pipe::add_exec(&w.file)?;
         }
         if fsync {
             w.file.sync_all()?;
@@ -748,6 +938,11 @@ fn entry_from_cap(name: String, md: &cap_std::fs::Metadata) -> Entry {
 
 /// Liste un dossier du partage (dans le bac à sable), sans les fichiers partiels.
 fn list_rel(dir: &Dir, rel: &Path) -> io::Result<Vec<Entry>> {
+    Ok(list_rel_ino(dir, rel)?.into_iter().map(|(e, _)| e).collect())
+}
+
+/// Idem, avec le numéro d'inode de chaque entrée (0 s'il n'est pas connu).
+fn list_rel_ino(dir: &Dir, rel: &Path) -> io::Result<Vec<(Entry, u64)>> {
     // Toujours un descripteur neuf : un `dup` partagerait la position de lecture
     // du dossier racine, et le listing suivant reviendrait vide.
     let sub = dir.open_dir(rel)?;
@@ -756,23 +951,31 @@ fn list_rel(dir: &Dir, rel: &Path) -> io::Result<Vec<Entry>> {
         use std::os::fd::AsRawFd;
         // getattrlistbulk sur le descripteur ouvert par cap-std : rapide ET confiné.
         match ferrite_core::list::list_fd(sub.as_raw_fd()) {
-            Ok(v) => v,
+            Ok(v) => v.into_iter().map(|e| (e, 0)).collect(),
             Err(_) => list_cap(&sub)?,
         }
     };
     #[cfg(not(target_os = "macos"))]
     let mut entries = list_cap(&sub)?;
-    entries.retain(|e| !paths::is_part_name(&e.name));
+    entries.retain(|(e, _)| !paths::is_part_name(&e.name));
     Ok(entries)
 }
 
-fn list_cap(dir: &Dir) -> io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for de in dir.entries()? {
-        let de = de?;
+fn list_cap(dir: &Dir) -> io::Result<Vec<(Entry, u64)>> {
+    // Entrées lues dans l'ordre des inodes, et non dans l'ordre de hachage
+    // des noms (aléatoire sur ext4) : sur disque dur, les lectures suivantes
+    // (attributs, puis métadonnées des photos) deviennent voisines. Mesuré sur
+    // un NAS : −10 % sur la lecture des métadonnées de 24 000 photos.
+    let mut entries = dir.entries()?.collect::<io::Result<Vec<_>>>()?;
+    {
+        use rustix::fs::DirEntryExt;
+        entries.sort_unstable_by_key(|de| de.ino());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for de in entries {
         let name = de.file_name().to_string_lossy().into_owned();
         if let Ok(md) = de.metadata() {
-            out.push(entry_from_cap(name, &md));
+            out.push((entry_from_cap(name, &md), md.ino()));
         }
     }
     Ok(out)

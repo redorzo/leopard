@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, FileTimes, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -911,12 +911,13 @@ fn stream_copy(src: &Path, output: &mut File, progress: &Progress) -> io::Result
             if progress.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "annulé"));
             }
-            output.write_all(&buf[..n])?;
+            // Blocs nuls sautés : une image disque creuse le reste à l'arrivée.
+            crate::sparse::write(output, &buf[..n])?;
             progress.add_bytes(n as u64);
             let _ = empty_tx.send(buf);
         }
         drop(empty_tx);
-        Ok(())
+        crate::sparse::finish(output)
     })?;
     Ok(input)
 }
@@ -1182,6 +1183,8 @@ mod tests {
     }
 
     /// Cas 3 : fichiers en lecture seule (0444) et verrouillés (`uchg`), par clone et en flux.
+    /// Les drapeaux BSD (`uchg`) n'existent que sous macOS.
+    #[cfg(target_os = "macos")]
     #[test]
     fn copy_readonly_and_locked_files() {
         let base = tmpdir("readonly");
@@ -1229,12 +1232,14 @@ mod tests {
         force_remove(&base);
     }
 
+    #[cfg(target_os = "macos")]
     fn set_flags(p: &Path, f: u32) {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::lchflags(c.as_ptr(), f) }, 0);
     }
 
+    #[cfg(target_os = "macos")]
     fn flags(p: &Path) -> u32 {
         use std::os::macos::fs::MetadataExt as _;
         fs::symlink_metadata(p).unwrap().st_flags()
@@ -1321,6 +1326,7 @@ mod tests {
         fs::write(src.join("sous/cle"), b"secret").unwrap();
         fs::set_permissions(src.join("sous"), fs::Permissions::from_mode(0o750)).unwrap();
         fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(target_os = "macos")]
         set_flags(&src.join("sous"), 0x8000); // UF_HIDDEN
         let old = unix_to_system_time(1_000_000_000);
         File::open(src.join("sous")).unwrap().set_modified(old).unwrap();
@@ -1329,6 +1335,7 @@ mod tests {
         run_local_copy(&job(vec![src.clone()], &dst, false, ConflictPolicy::SmartKeepBoth), &Progress::new()).unwrap();
         assert_eq!(mode(&dst.join("ssh")), 0o700);
         assert_eq!(mode(&dst.join("ssh/sous")), 0o750);
+        #[cfg(target_os = "macos")]
         assert_ne!(flags(&dst.join("ssh/sous")) & 0x8000, 0);
         for d in ["ssh", "ssh/sous"] {
             assert_eq!(fs::metadata(dst.join(d)).unwrap().modified().unwrap(), old, "{d}");

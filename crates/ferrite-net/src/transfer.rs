@@ -55,7 +55,9 @@ impl Compression {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferOptions {
-    /// Fichiers transférés simultanément.
+    /// Petits fichiers transférés simultanément (chacun coûte un aller-retour
+    /// réseau : 128 en vol couvrent ~20 ms de latence). Les gros fichiers ont
+    /// leur propre voie, limitée à 8.
     pub parallel: usize,
     pub compression: Compression,
     pub conflict: ConflictPolicy,
@@ -65,7 +67,7 @@ pub struct TransferOptions {
 
 impl Default for TransferOptions {
     fn default() -> Self {
-        Self { parallel: 32, compression: Compression::Auto, conflict: ConflictPolicy::SmartKeepBoth, resume: true }
+        Self { parallel: 128, compression: Compression::Auto, conflict: ConflictPolicy::SmartKeepBoth, resume: true }
     }
 }
 
@@ -196,46 +198,36 @@ async fn download_inner(
     .await??;
     progress.set_phase(Phase::Transferring);
 
-    let sem = Arc::new(Semaphore::new(opts.parallel.clamp(1, 256)));
-    let mut set = JoinSet::new();
-    for t in tasks {
-        if progress.is_cancelled() {
-            break;
-        }
-        let permit = sem.clone().acquire_owned().await?;
-        let (client, progress, share, opts) = (client.clone(), progress.clone(), share.to_string(), opts.clone());
-        let kept = kept.clone();
-        set.spawn(async move {
-            let _permit = permit;
-            if progress.is_cancelled() {
-                return;
-            }
-            let path = match resolve_local(&t.local, t.size, t.mtime, opts.conflict) {
-                Resolution::Skip => {
-                    if !local_identical(&t.local, t.size, t.mtime) {
-                        kept.fetch_add(1, Ordering::Relaxed);
-                    }
-                    progress.file_skipped(t.size);
+    let run = {
+        let (client, progress, share, opts, kept) = (client.clone(), progress.clone(), share.to_string(), opts.clone(), kept.clone());
+        move |t: DownloadTask| {
+            let (client, progress, share, opts, kept) = (client.clone(), progress.clone(), share.clone(), opts.clone(), kept.clone());
+            async move {
+                if progress.is_cancelled() {
                     return;
                 }
-                Resolution::Write { path, .. } => path,
-            };
-            progress.set_current(paths::basename(&t.remote).to_string());
-            let compress = opts.compression.for_name(&t.remote);
-            let res = busy_retry(&progress, || client.download_file(&share, &t.remote, &path, compress, opts.resume, &progress)).await;
-            match res {
-                Ok(()) => progress.file_done(),
-                Err(e) if progress.is_cancelled() => drop(e),
-                Err(e) => progress.error(format!("{} : {e:#}", t.remote)),
+                let path = match resolve_local(&t.local, t.size, t.mtime, opts.conflict) {
+                    Resolution::Skip => {
+                        if !local_identical(&t.local, t.size, t.mtime) {
+                            kept.fetch_add(1, Ordering::Relaxed);
+                        }
+                        progress.file_skipped(t.size);
+                        return;
+                    }
+                    Resolution::Write { path, .. } => path,
+                };
+                progress.set_current(paths::basename(&t.remote).to_string());
+                let compress = opts.compression.for_name(&t.remote);
+                let res = retry(&progress, || client.download_file(&share, &t.remote, &path, compress, opts.resume, &progress)).await;
+                match res {
+                    Ok(()) => progress.file_done(),
+                    Err(e) if progress.is_cancelled() => drop(e),
+                    Err(e) => progress.error(format!("{} : {e:#}", t.remote)),
+                }
             }
-        });
-        while let Some(r) = set.try_join_next() {
-            r?;
         }
-    }
-    while let Some(r) = set.join_next().await {
-        r?;
-    }
+    };
+    run_lanes(tasks, |t| t.size, opts.parallel, progress, run).await?;
     // Des plus profonds aux parents, pour qu'un parent garde bien sa date.
     dir_times.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
     for (dir, m) in dir_times {
@@ -249,26 +241,92 @@ async fn download_inner(
 /// Le serveur répond « occupé » quand il est saturé ou qu'un autre envoi vise
 /// déjà le même fichier : on réessaie quelques fois, avec un délai croissant
 /// (0,5 s, 1 s, 2 s, 4 s, 8 s), au lieu de compter tout de suite un échec.
-async fn busy_retry<F, Fut>(progress: &Progress, mut op: F) -> Result<()>
+/// Fichiers à partir de cette taille : voie des gros fichiers.
+const BIG_FILE: u64 = 8 * 1024 * 1024;
+/// Gros fichiers transférés en même temps. Ils partagent la même connexion,
+/// donc la même fenêtre de congestion : au-delà, on n'ajouterait que de la
+/// mémoire (quelques Mo de tampons chacun) et des déplacements de tête sur un
+/// disque dur.
+const MAX_BIG_FILES: usize = 8;
+
+/// Exécute `run` pour chaque tâche, sur deux voies simultanées :
+/// - les petits fichiers, limités par la latence (un aller-retour réseau
+///   chacun) : beaucoup en parallèle (`parallel`), pour couvrir le délai ;
+/// - les gros fichiers, limités par le débit : peu de places.
+///
+/// Un gros fichier en attente de place ne bloque jamais les petits.
+async fn run_lanes<T, F, Fut>(
+    tasks: Vec<T>,
+    size: impl Fn(&T) -> u64,
+    parallel: usize,
+    progress: &Arc<Progress>,
+    run: F,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Clone,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (big, small): (Vec<T>, Vec<T>) = tasks.into_iter().partition(|t| size(t) >= BIG_FILE);
+    let lane = |list: Vec<T>, slots: usize| {
+        let run = run.clone();
+        async move {
+            let sem = Arc::new(Semaphore::new(slots));
+            let mut set = JoinSet::new();
+            for t in list {
+                if progress.is_cancelled() {
+                    break;
+                }
+                let permit = sem.clone().acquire_owned().await?;
+                let job = run(t);
+                set.spawn(async move {
+                    let _permit = permit;
+                    job.await
+                });
+                while let Some(r) = set.try_join_next() {
+                    r?;
+                }
+            }
+            while let Some(r) = set.join_next().await {
+                r?;
+            }
+            anyhow::Ok(())
+        }
+    };
+    let parallel = parallel.clamp(1, 256);
+    let (a, b) = tokio::join!(lane(small, parallel), lane(big, parallel.min(MAX_BIG_FILES)));
+    a.and(b)
+}
+
+/// Relance un transfert de fichier :
+/// - jusqu'à 5 fois si le serveur est saturé (`Busy`), avec attente croissante ;
+/// - une fois si la vérification d'intégrité échoue. C'est le cas d'une reprise
+///   sur un fichier modifié depuis l'interruption : le partiel périmé vient
+///   d'être supprimé, la seconde tentative repart de zéro au lieu d'échouer.
+async fn retry<F, Fut>(progress: &Progress, mut op: F) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    use crate::proto::ErrorCode;
     let mut delay = std::time::Duration::from_millis(500);
-    for _ in 0..5 {
+    let (mut busy, mut integrity) = (0, false);
+    loop {
         match op().await {
-            Err(e) if is_busy(&e) && !progress.is_cancelled() => {
+            Err(e) if progress.is_cancelled() => return Err(e),
+            Err(e) if has_code(&e, ErrorCode::Busy) && busy < 5 => {
+                busy += 1;
                 tokio::time::sleep(delay).await;
                 delay *= 2;
             }
+            Err(e) if has_code(&e, ErrorCode::Integrity) && !integrity => integrity = true,
             other => return other,
         }
     }
-    op().await
 }
 
-fn is_busy(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<crate::proto::RemoteError>().is_some_and(|r| r.code == crate::proto::ErrorCode::Busy)
+fn has_code(e: &anyhow::Error, code: crate::proto::ErrorCode) -> bool {
+    e.downcast_ref::<crate::proto::RemoteError>().is_some_and(|r| r.code == code)
 }
 
 /// Chemin relatif local sûr pour un nom fourni par le serveur : un serveur
@@ -497,37 +555,32 @@ async fn upload_inner(
     }
     progress.set_phase(Phase::Transferring);
 
-    let mut set = JoinSet::new();
-    for t in tasks {
-        if progress.is_cancelled() {
-            break;
-        }
-        let permit = sem.clone().acquire_owned().await?;
+    let run = {
         let (client, progress, share, opts) = (client.clone(), progress.clone(), share.to_string(), opts.clone());
-        set.spawn(async move {
-            let _permit = permit;
-            if progress.is_cancelled() {
-                return;
+        move |t: UploadTask| {
+            let (client, progress, share, opts) = (client.clone(), progress.clone(), share.clone(), opts.clone());
+            async move {
+                if progress.is_cancelled() {
+                    return;
+                }
+                progress.set_current(paths::basename(&t.remote).to_string());
+                let compress = opts.compression.for_name(&t.remote);
+                // Reprise pour les gros fichiers seulement : les petits partent
+                // en envoi direct, sans attendre le serveur (voir `upload_file`).
+                let resume = opts.resume && t.size >= BIG_FILE;
+                let res = retry(&progress, || {
+                    client.upload_file(&t.local, &share, &t.remote, t.mode, compress, resume, &progress)
+                })
+                .await;
+                match res {
+                    Ok(()) => progress.file_done(),
+                    Err(e) if progress.is_cancelled() => drop(e),
+                    Err(e) => progress.error(format!("{} : {e:#}", t.local.display())),
+                }
             }
-            progress.set_current(paths::basename(&t.remote).to_string());
-            let compress = opts.compression.for_name(&t.remote);
-            let res = busy_retry(&progress, || {
-                client.upload_file(&t.local, &share, &t.remote, t.mode, compress, opts.resume, &progress)
-            })
-            .await;
-            match res {
-                Ok(()) => progress.file_done(),
-                Err(e) if progress.is_cancelled() => drop(e),
-                Err(e) => progress.error(format!("{} : {e:#}", t.local.display())),
-            }
-        });
-        while let Some(r) = set.try_join_next() {
-            r?;
         }
-    }
-    while let Some(r) = set.join_next().await {
-        r?;
-    }
+    };
+    run_lanes(tasks, |t| t.size, opts.parallel, progress, run).await?;
     Ok(kept)
 }
 

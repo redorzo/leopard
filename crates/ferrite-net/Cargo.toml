@@ -22,3 +22,13 @@ socket2.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 toml.workspace = true
+bytes = "1"
+# Uniquement pour activer l'envoi/la réception groupés de paquets sur Apple.
+quinn-udp = { version = "0.5", default-features = false, optional = true }
+
+[features]
+# Regroupe les paquets UDP (sendmsg_x / recvmsg_x) sur macOS : divise le nombre
+# d'appels système, principal goulot de QUIC sur Mac. Ces appels ne sont pas
+# publics (Firefox les utilise via la même option de quinn) : activé pour le
+# serveur et la CLI, pas pour l'app iPhone.
+fast-apple-datapath = ["dep:quinn-udp", "quinn-udp/fast-apple-datapath"]

@@ -30,6 +30,9 @@ pub struct Config {
     /// Taille maximale du cache de miniatures, en Mio (les plus anciennes sont
     /// supprimées au-delà).
     pub thumb_cache_mb: u64,
+    /// Au démarrage, indexer les photos et vidéos de chaque partage puis
+    /// préparer leurs miniatures, en tâche de fond et à basse priorité.
+    pub prepare_on_start: bool,
     #[serde(rename = "share")]
     pub shares: Vec<ShareConfig>,
 }
@@ -48,6 +51,7 @@ impl Default for Config {
             require_address_validation: true,
             fsync: false,
             thumb_cache_mb: 5 * 1024,
+            prepare_on_start: true,
             shares: Vec::new(),
         }
     }

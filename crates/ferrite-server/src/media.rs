@@ -6,7 +6,7 @@ use ferrite_net::proto::{MediaItem, MediaKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -63,60 +63,65 @@ fn naive_unix(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
 }
 
-/// Octets lus au plus pour trouver l'EXIF : `kamadak-exif` charge les TIFF
-/// et RAW en entier (et un HEIF forgé peut le pousser à faire de même).
-pub const EXIF_READ_LIMIT: u64 = 16 * 1024 * 1024;
-
-/// Lecteur tronqué à `cap` octets : au-delà, fin de fichier. `Seek` est
-/// conservé (et calculé sur la longueur tronquée pour `SeekFrom::End`).
-pub struct Capped<R> {
-    inner: R,
-    pos: u64,
-    cap: u64,
-}
-
-impl<R: Read + Seek> Capped<R> {
-    pub fn new(mut inner: R, cap: u64) -> std::io::Result<Self> {
-        let pos = inner.stream_position()?;
-        Ok(Capped { inner, pos, cap })
+/// Fil courant à basse priorité : processeur (nice 10) et disque (Linux :
+/// classe « best effort » la plus basse), pour les travaux de fond.
+pub fn lower_thread_priority() {
+    // SAFETY : appels système sans pointeur, sur le fil courant (qui = 0).
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        #[cfg(target_os = "linux")]
+        libc::syscall(libc::SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, (2 << 13) | 7 /* BE, niveau 7 */);
     }
 }
 
-impl<R: Read> Read for Capped<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.cap.saturating_sub(self.pos);
-        if left == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = self.inner.read(&mut buf[..want])?;
-        self.pos += n as u64;
-        Ok(n)
+/// Métadonnées d'une photo, quel que soit son format : seuls les en-têtes et
+/// le bloc EXIF sont lus (quelques Ko), jamais l'image (voir `imgmeta`).
+fn read_exif(mut file: std::fs::File) -> Meta {
+    use crate::imgmeta::{self, Format};
+    // Lecture ponctuelle : pas de lecture anticipée du noyau (sur disque dur,
+    // elle doublait les octets lus sans rien apporter).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY : descripteur valide, simple conseil au noyau.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     }
+    let mut buf = vec![0u8; imgmeta::HEAD];
+    let n = imgmeta::read_up_to(&mut file, &mut buf);
+    let head = &buf[..n];
+    let fmt = imgmeta::sniff(head);
+    // Un bloc incomplet (TIFF tronqué) donne ce qui a pu être lu.
+    let parse = |tiff: Vec<u8>| exif::Reader::new().continue_on_error(true).read_raw(tiff).or_else(|e| e.distill_partial_result(|_| {})).ok();
+    if fmt == Format::Heif {
+        // Table des matières HEIF : seul le bloc EXIF est lu.
+        return crate::heif::Heif::parse(&mut file)
+            .and_then(|h| h.exif_tiff(&mut file))
+            .and_then(parse)
+            .map(|ex| meta_from_exif(&ex))
+            .unwrap_or_default();
+    }
+    let mut src = imgmeta::Src::new(&mut file, head);
+    let mut meta = imgmeta::exif_tiff(&mut src, fmt).and_then(parse).map(|ex| meta_from_exif(&ex)).unwrap_or_default();
+    // TIFF/RAW dont les IFD utiles dépassent le premier bloc : 1 Mo, pas plus.
+    if fmt == Format::Tiff
+        && meta.taken.is_none()
+        && n == imgmeta::HEAD
+        && let Some(ex) = imgmeta::tiff_head(&mut src, imgmeta::TIFF_PREFIX).and_then(parse)
+    {
+        meta = meta_from_exif(&ex);
+    }
+    // Sans EXIF (captures d'écran, GIF, WebP) : dimensions de l'en-tête.
+    if meta.width.is_none()
+        && let Some((w, h)) = imgmeta::dims(&mut src, fmt)
+    {
+        meta.width = Some(w);
+        meta.height = Some(h);
+    }
+    meta
 }
 
-impl<R: Seek> Seek for Capped<R> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(p) => p,
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d).ok_or(std::io::ErrorKind::InvalidInput)?,
-            SeekFrom::End(d) => {
-                let len = self.inner.seek(SeekFrom::End(0))?.min(self.cap);
-                len.checked_add_signed(d).ok_or(std::io::ErrorKind::InvalidInput)?
-            }
-        };
-        self.pos = self.inner.seek(SeekFrom::Start(target))?;
-        Ok(self.pos)
-    }
-}
-
-fn read_exif(file: std::fs::File) -> Meta {
+fn meta_from_exif(ex: &exif::Exif) -> Meta {
     use exif::{In, Tag, Value};
-    let Ok(capped) = Capped::new(file, EXIF_READ_LIMIT) else { return Meta::default() };
-    let mut r = BufReader::new(capped);
-    let Ok(ex) = exif::Reader::new().read_from_container(&mut r) else {
-        return Meta::default();
-    };
     let taken = [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime].iter().find_map(|t| {
         let f = ex.get_field(*t, In::PRIMARY)?;
         let Value::Ascii(v) = &f.value else { return None };
@@ -286,7 +291,9 @@ impl MediaCache {
 
 /// Côtés de miniature servis : toute demande est arrondie vers le haut à
 /// l'une de ces tailles, ce qui borne le nombre de variantes en cache.
-pub const THUMB_SIZES: [u32; 5] = [128, 256, 512, 1024, 2048];
+/// 1080 : la largeur du fil de l'app (comme Instagram) ; elle était arrondie
+/// à 2048, soit des images 3,6 fois plus lourdes que nécessaire.
+pub const THUMB_SIZES: [u32; 5] = [128, 256, 512, 1080, 2048];
 
 pub fn round_thumb_size(max: u32) -> u32 {
     THUMB_SIZES.iter().copied().find(|&s| max <= s).unwrap_or(2048)
@@ -296,6 +303,18 @@ pub fn round_thumb_size(max: u32) -> u32 {
 pub struct Thumbs {
     pub dir: PathBuf,
     pub sem: tokio::sync::Semaphore,
+    /// Générations d'avance simultanées (au plus la moitié de `sem` : les
+    /// demandes de l'app trouvent toujours des places libres).
+    pub background: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Préparations d'avance en cours (partage + dossier) : une seule à la fois.
+    pub warming: Mutex<HashSet<String>>,
+    /// Miniatures impossibles à produire (format non pris en charge, fichier
+    /// abîmé) : on ne relance pas l'outil à chaque demande. La clé inclut
+    /// taille et date du fichier : un fichier modifié est retenté.
+    pub failed: Mutex<HashSet<String>>,
+    /// Verrous par miniature (répartis par condensé de la clé) : deux demandes
+    /// de la même miniature ne la génèrent qu'une fois, la seconde attend.
+    locks: Vec<tokio::sync::Mutex<()>>,
     /// Taille maximale du cache, en octets.
     pub max_bytes: u64,
 }
@@ -305,8 +324,25 @@ const WORK_DIR: &str = ".work";
 
 impl Thumbs {
     pub fn new(dir: PathBuf, max_bytes: u64) -> Self {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
-        Thumbs { dir, sem: tokio::sync::Semaphore::new(n), max_bytes }
+        // Outils lancés avec un seul fil d'exécution chacun : la moitié des cœurs
+        // en parallèle occupe bien la machine sans l'étouffer.
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let n = (cores / 2).clamp(2, 12);
+        Thumbs {
+            dir,
+            sem: tokio::sync::Semaphore::new(n),
+            background: std::sync::Arc::new(tokio::sync::Semaphore::new((n / 2).max(1))),
+            warming: Mutex::new(HashSet::new()),
+            failed: Mutex::new(HashSet::new()),
+            locks: (0..1024).map(|_| tokio::sync::Mutex::new(())).collect(),
+            max_bytes,
+        }
+    }
+
+    /// Verrou de génération de la miniature `key` (condensé hexadécimal).
+    pub fn lock_for(&self, key: &str) -> &tokio::sync::Mutex<()> {
+        let n = usize::from_str_radix(&key[..4], 16).unwrap_or(0);
+        &self.locks[n % self.locks.len()]
     }
 
     pub fn cache_path(&self, key: &str) -> PathBuf {
@@ -395,6 +431,15 @@ async fn run(cmd: &str, args: &[&OsStr], input: Option<&OwnedFd>) -> Result<()> 
     let mut c = tokio::process::Command::new(cmd);
     c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     c.kill_on_drop(true);
+    // Priorité basse : les miniatures ne doivent jamais ralentir les autres
+    // services de la machine (sites, machines virtuelles…).
+    // SAFETY : `setpriority` est un simple appel système, sûr entre fork et exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            Ok(())
+        });
+    }
     if let Some(fd) = input {
         let raw = fd.as_raw_fd();
         // SAFETY : la fermeture s'exécute dans l'enfant entre fork et exec ;
@@ -445,12 +490,14 @@ fn rewind(fd: &OwnedFd) {
 
 /// Extension sûre (alphanumérique, courte) reprise du nom d'origine : ImageIO
 /// s'en sert pour reconnaître certains formats RAW.
+#[cfg(target_os = "macos")]
 fn safe_ext(ext: &str) -> String {
     let e: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>().to_ascii_lowercase();
     if e.is_empty() { "img".into() } else { e }
 }
 
 /// Plafond de la copie privée quand le clonage instantané est impossible.
+#[cfg(target_os = "macos")]
 const MAX_PRIVATE_COPY: u64 = 1024 * 1024 * 1024;
 
 /// Copie privée du fichier ouvert, dans le dossier de travail du serveur :
@@ -500,8 +547,209 @@ pub async fn generate(file: std::fs::File, ext: &str, kind: MediaKind, max: u32,
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (ext, work, &file);
+    {
+        // Linux, NAS : ImageMagick pour JPEG (décodage directement à la taille
+        // utile, ~4× plus rapide que ffmpeg) et HEIC (photos d'iPhone, que le
+        // ffmpeg des distributions courantes ne sait pas lire).
+        // RAW : aperçu JPEG intégré (le décodage de l'image brute n'est pas
+        // à la portée d'ImageMagick ni de ffmpeg sans outils en plus).
+        if kind == MediaKind::Photo
+            && is_raw(ext)
+            && generate_raw_preview(&file, max, out, work).await.is_ok()
+            && out.exists()
+        {
+            return Ok(());
+        }
+        // HEIC en petite taille : vignette intégrée (320×240 sur iPhone),
+        // décodée en quelques ms au lieu de ~0,6 s pour l'image complète.
+        if kind == MediaKind::Photo
+            && magick_coder(ext) == Some("heic")
+            && generate_heif_embedded(&file, max, out, work).await.is_ok()
+            && out.exists()
+        {
+            return Ok(());
+        }
+        if kind == MediaKind::Photo
+            && let Some(coder) = magick_coder(ext)
+            && let Some(bin) = magick()
+            && generate_magick(bin, &fd, coder, max, out, None).await.is_ok()
+            && out.exists()
+        {
+            return Ok(());
+        }
+    }
     generate_ffmpeg(&fd, kind, max, out).await
+}
+
+/// Miniature depuis la vignette HEVC intégrée au HEIC, si elle est assez
+/// grande pour la taille demandée (rotation et miroir d'affichage appliqués).
+#[cfg(not(target_os = "macos"))]
+async fn generate_heif_embedded(file: &std::fs::File, max: u32, out: &Path, work: &Path) -> Result<()> {
+    use crate::heif::{Heif, Transform};
+    let mut f = file;
+    f.seek(SeekFrom::Start(0))?;
+    let h = Heif::parse(&mut f).context("table HEIF illisible")?;
+    let t = h.thumbnail(&mut f).context("pas de vignette intégrée")?;
+    // Assez grande (à 20 % près) : sinon l'image complète, pour ne rien flouter.
+    if (t.width.max(t.height) as f64) < max as f64 * 0.8 {
+        bail!("vignette intégrée trop petite");
+    }
+    let tmp = private_tmp(work, "hevc", &t.annexb)?;
+    let mut filters: Vec<String> = t
+        .transforms
+        .iter()
+        .map(|tr| {
+            match tr {
+                Transform::Rotate(1) => "transpose=2",
+                Transform::Rotate(2) => "hflip,vflip",
+                Transform::Rotate(3) => "transpose=1",
+                Transform::Rotate(_) => "null",
+                Transform::MirrorHorizontal => "hflip",
+                Transform::MirrorVertical => "vflip",
+            }
+            .to_string()
+        })
+        .collect();
+    filters.push(format!("scale='min({max},iw)':'min({max},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"));
+    let args = [
+        os("-nostdin"),
+        os("-loglevel"),
+        os("error"),
+        os("-y"),
+        os("-threads"),
+        os("1"),
+        os("-f"),
+        os("hevc"),
+        os("-i"),
+        tmp.as_os_str().to_owned(),
+        os("-frames:v"),
+        os("1"),
+        os("-vf"),
+        os(&filters.join(",")),
+        os("-q:v"),
+        os("4"),
+        out.as_os_str().to_owned(),
+    ];
+    let refs: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    let res = run("ffmpeg", &refs, None).await;
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+/// Décodeur ImageMagick imposé selon l'extension. Toujours explicite : un
+/// fichier nommé `.jpg` qui contiendrait autre chose (SVG, PostScript…) n'est
+/// jamais confié à un autre décodeur (attaques de type « ImageTragick »).
+#[cfg(not(target_os = "macos"))]
+fn magick_coder(ext: &str) -> Option<&'static str> {
+    // Mesuré sur un NAS : ImageMagick est 1,3 à 3,6 fois plus rapide que
+    // ffmpeg sur chacun de ces formats (et ffmpeg ne lit pas le HEIC).
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "jpe" => Some("jpeg"),
+        "heic" | "heif" | "hif" => Some("heic"),
+        "png" => Some("png"),
+        "webp" => Some("webp"),
+        "gif" => Some("gif"),
+        "tif" | "tiff" => Some("tiff"),
+        "avif" => Some("avif"),
+        _ => None,
+    }
+}
+
+/// Formats RAW d'appareils photo.
+#[cfg(not(target_os = "macos"))]
+fn is_raw(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "dng" | "cr2" | "nef" | "arw" | "raf" | "orf" | "rw2")
+}
+
+/// Copie privée d'octets à décoder (jamais servie, à supprimer après usage).
+#[cfg(not(target_os = "macos"))]
+fn private_tmp(work: &Path, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(work)?;
+    let tmp = work.join(format!("{}.{ext}", ferrite_net::crypto::b64(&ferrite_net::crypto::random_bytes::<9>())));
+    let mut w = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    w.write_all(bytes)?;
+    Ok(tmp)
+}
+
+/// Miniature d'un RAW depuis son plus grand aperçu JPEG intégré, tourné
+/// selon l'orientation du RAW (l'aperçu lui-même n'en porte souvent pas).
+#[cfg(not(target_os = "macos"))]
+async fn generate_raw_preview(file: &std::fs::File, max: u32, out: &Path, work: &Path) -> Result<()> {
+    use crate::imgmeta;
+    let bin = magick().context("ImageMagick absent")?;
+    let mut f = file;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; imgmeta::HEAD];
+    let n = imgmeta::read_up_to(&mut f, &mut head);
+    let fmt = imgmeta::sniff(&head[..n]);
+    let p = imgmeta::raw_preview(&mut imgmeta::Src::new(&mut f, &head[..n]), fmt).context("pas d'aperçu JPEG intégré")?;
+    if p.offset.checked_add(p.len).is_none_or(|end| end > len) {
+        bail!("aperçu hors du fichier");
+    }
+    let jpeg = imgmeta::read_preview(&mut f, &p).context("aperçu illisible")?;
+    let tmp = private_tmp(work, "jpg", &jpeg)?;
+    let res = async {
+        let fd = high_fd(&std::fs::File::open(&tmp)?)?;
+        generate_magick(bin, &fd, "jpeg", max, out, p.orientation).await
+    }
+    .await;
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+/// `magick` (ImageMagick 7) ou `convert` (ImageMagick 6), cherché une fois dans le PATH.
+#[cfg(not(target_os = "macos"))]
+fn magick() -> Option<&'static str> {
+    static FOUND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let path = std::env::var_os("PATH")?;
+        ["magick", "convert"].into_iter().find(|bin| {
+            std::env::split_paths(&path).any(|d| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(d.join(bin)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn generate_magick(bin: &str, fd: &OwnedFd, coder: &str, max: u32, out: &Path, orientation: Option<u16>) -> Result<()> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    // Bornes de ressources par image, un seul fil (plusieurs images en parallèle).
+    for (k, v) in [("memory", "512MiB"), ("map", "1GiB"), ("thread", "1"), ("time", "40")] {
+        args.extend([os("-limit"), os(k), os(v)]);
+    }
+    if coder == "jpeg" {
+        // libjpeg décode directement à la taille utile (1/2, 1/4, 1/8).
+        args.extend([os("-define"), os(&format!("jpeg:size={}x{}", max * 2, max * 2))]);
+    }
+    // GIF animé, TIFF multipage : première image seulement.
+    let frame = if matches!(coder, "gif" | "tiff" | "webp") { "[0]" } else { "" };
+    args.push(os(&format!("{coder}:/dev/fd/{CHILD_FD}{frame}")));
+    // Orientation imposée (RAW) : remplace celle que porte l'image.
+    if let Some(o) = orientation {
+        let name = ["TopLeft", "TopLeft", "TopRight", "BottomRight", "BottomLeft", "LeftTop", "RightTop", "RightBottom", "LeftBottom"];
+        args.extend([os("-orient"), os(name.get(o as usize).copied().unwrap_or("TopLeft"))]);
+    }
+    args.extend([
+        // Photos prises de côté : rotation EXIF appliquée.
+        os("-auto-orient"),
+        // Réduction seulement (jamais d'agrandissement) ; `-thumbnail` retire
+        // aussi les métadonnées (aucune position GPS dans les miniatures).
+        os("-thumbnail"),
+        os(&format!("{max}x{max}>")),
+        os("-quality"),
+        os("82"),
+    ]);
+    let mut target = os("jpeg:");
+    target.push(out.as_os_str());
+    args.push(target);
+    let refs: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    rewind(fd);
+    run(bin, &refs, Some(fd)).await
 }
 
 fn os(s: &str) -> std::ffi::OsString {
@@ -551,23 +799,131 @@ async fn generate_apple(file: &std::fs::File, fd: &OwnedFd, ext: &str, kind: Med
 async fn generate_ffmpeg(fd: &OwnedFd, kind: MediaKind, max: u32, out: &Path) -> Result<()> {
     // `format=yuvj420p` : certaines vidéos (YUV « limité ») sont sinon refusées par l'encodeur JPEG.
     let scale = format!("scale='min({max},iw)':'min({max},ih)':force_original_aspect_ratio=decrease,format=yuvj420p");
-    let mut args: Vec<std::ffi::OsString> = vec![os("-nostdin"), os("-loglevel"), os("error"), os("-y")];
-    if kind == MediaKind::Video {
-        args.extend([os("-ss"), os("1")]);
+    // Vidéo : la première image clé, seule décodée (`nokey` : le décodeur
+    // n'attend pas les images suivantes), sur un seul fil (plusieurs miniatures
+    // sont produites en parallèle). Mesuré sur un NAS, 12 en parallèle :
+    // 2 à 4 s au lieu de 10 à 11 s pour 96 vidéos. Avancer d'abord à 1 s ne
+    // donnait rien quand la seule image clé est au début (fréquent) et
+    // obligeait à relancer ffmpeg. En secours (flux sans image clé marquée) :
+    // la première image, décodée normalement.
+    let seeks: &[&[&str]] = if kind == MediaKind::Video {
+        &[&["-threads", "1", "-skip_frame", "nokey"], &["-threads", "1"]]
+    } else {
+        &[&["-threads", "1"]]
+    };
+    for seek in seeks {
+        let mut args: Vec<std::ffi::OsString> = vec![os("-nostdin"), os("-loglevel"), os("error"), os("-y")];
+        args.extend(seek.iter().map(|a| os(a)));
+        args.extend([os("-i"), dev_fd(), os("-frames:v"), os("1"), os("-vf"), os(&scale), os("-q:v"), os("4"), out.as_os_str().to_owned()]);
+        let refs: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+        rewind(fd);
+        run("ffmpeg", &refs, Some(fd)).await.context("aucun générateur de miniatures disponible (installez ffmpeg)")?;
+        if out.exists() {
+            return Ok(());
+        }
     }
-    args.extend([os("-i"), dev_fd(), os("-frames:v"), os("1"), os("-vf"), os(&scale), os("-q:v"), os("4"), out.as_os_str().to_owned()]);
-    let refs: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
-    rewind(fd);
-    run("ffmpeg", &refs, Some(fd)).await.context("aucun générateur de miniatures disponible (installez ffmpeg)")?;
-    if !out.exists() {
-        bail!("miniature non produite");
-    }
-    Ok(())
+    bail!("miniature non produite")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HEIC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/iphone-like.heic");
+
+    /// Métadonnées d'une photo d'iPhone (HEIC) : date de prise de vue et GPS.
+    #[test]
+    fn heic_metadata_via_table_of_contents() {
+        let m = read_meta(std::fs::File::open(HEIC).unwrap(), MediaKind::Photo);
+        assert_eq!(m.taken, naive_unix(2024, 7, 14, 18, 30, 5));
+        let (lat, lon) = (m.lat.unwrap(), m.lon.unwrap());
+        assert!((lat - 48.8584).abs() < 1e-3 && (lon - 2.2945).abs() < 1e-3, "{lat} {lon}");
+    }
+
+    /// Linux : miniature HEIC par la vignette intégrée (petite taille) et par
+    /// ImageMagick (grande taille), toutes deux dans le bon sens d'affichage :
+    /// la photo est « tournée de 90° », le repère rouge doit finir en haut à droite.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn heic_thumbnails_on_linux_are_upright() {
+        let has = |c: &str| std::process::Command::new(c).arg("-version").output().is_ok_and(|o| o.status.success());
+        if !has("ffmpeg") || !has("ffprobe") {
+            eprintln!("ffmpeg indisponible : test ignoré");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ferrite-heic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 256 px : vignette intégrée (320×240 avant rotation).
+        let small = base.join("small.jpg");
+        generate_heif_embedded(&std::fs::File::open(HEIC).unwrap(), 256, &small, &base.join("work")).await.unwrap();
+        let (dims, px) = probe(&small);
+        assert_eq!(dims, "192,256", "portrait");
+        assert!(red(px), "repère rouge en haut à droite : {px:?}");
+
+        // 1080 px : image complète, par le chemin normal (ImageMagick si présent).
+        let big = base.join("big.jpg");
+        generate(std::fs::File::open(HEIC).unwrap(), "heic", MediaKind::Photo, 1080, &big, &base.join("work")).await.unwrap();
+        let (dims, px) = probe(&big);
+        assert_eq!(dims, "810,1080");
+        assert!(red(px), "repère rouge en haut à droite : {px:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Dimensions (« l,h ») et couleur du pixel proche du coin haut-droit.
+    #[cfg(not(target_os = "macos"))]
+    fn probe(p: &Path) -> (String, [u8; 3]) {
+        let dims = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .arg(p)
+            .output()
+            .unwrap();
+        let px = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(p)
+            .args(["-vf", "format=rgb24,crop=1:1:iw-6:5", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .output()
+            .unwrap();
+        (String::from_utf8_lossy(&dims.stdout).trim().to_string(), px.stdout[..3].try_into().unwrap())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn red(c: [u8; 3]) -> bool {
+        c[0] > 180 && c[1] < 90 && c[2] < 90
+    }
+
+    /// Linux : miniature d'un RAW par son aperçu JPEG intégré (et non par les
+    /// données brutes, plus grandes), tournée selon l'orientation du RAW.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn raw_thumbnail_from_embedded_preview_is_upright() {
+        let ok = |c: &str| std::process::Command::new(c).arg("-version").output().is_ok_and(|o| o.status.success());
+        if !ok("ffmpeg") || magick().is_none() {
+            eprintln!("ffmpeg ou ImageMagick indisponible : test ignoré");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ferrite-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Aperçu 320×240, repère rouge en haut à gauche ; RAW « tourné de 90° ».
+        let jpg = base.join("p.jpg");
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=320x240", "-vf", "drawbox=x=0:y=0:w=80:h=60:color=red:t=fill", "-frames:v", "1", "-q:v", "2"])
+            .arg(&jpg)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let raw = base.join("x.nef");
+        std::fs::write(&raw, crate::imgmeta::tests::fake_raw(&std::fs::read(&jpg).unwrap(), 6)).unwrap();
+        let out = base.join("t.jpg");
+        generate(std::fs::File::open(&raw).unwrap(), "nef", MediaKind::Photo, 256, &out, &base.join("work")).await.unwrap();
+        let (dims, px) = probe(&out);
+        assert_eq!(dims, "192,256", "portrait");
+        assert!(red(px), "repère rouge en haut à droite : {px:?}");
+        assert_eq!(std::fs::read_dir(base.join("work")).unwrap().count(), 0, "copie privée supprimée");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn thumb_sizes_are_rounded_up() {
@@ -576,62 +932,10 @@ mod tests {
         assert_eq!(round_thumb_size(128), 128);
         assert_eq!(round_thumb_size(129), 256);
         assert_eq!(round_thumb_size(300), 512);
-        assert_eq!(round_thumb_size(1024), 1024);
+        assert_eq!(round_thumb_size(1024), 1080);
+        assert_eq!(round_thumb_size(1080), 1080);
         assert_eq!(round_thumb_size(1500), 2048);
         assert_eq!(round_thumb_size(u32::MAX), 2048);
-    }
-
-    /// Flux virtuel de `len` octets (un en-tête TIFF puis des zéros) qui compte
-    /// les octets réellement lus, sans rien allouer.
-    struct Virtual {
-        pos: u64,
-        len: u64,
-        read: u64,
-    }
-
-    impl Read for Virtual {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
-            for (i, b) in buf[..n].iter_mut().enumerate() {
-                *b = *b"II*\0\x08\0\0\0".get((self.pos as usize) + i).unwrap_or(&0);
-            }
-            self.pos += n as u64;
-            self.read += n as u64;
-            Ok(n)
-        }
-    }
-
-    impl Seek for Virtual {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.pos = match pos {
-                SeekFrom::Start(p) => p,
-                SeekFrom::End(d) => self.len.checked_add_signed(d).unwrap(),
-                SeekFrom::Current(d) => self.pos.checked_add_signed(d).unwrap(),
-            };
-            Ok(self.pos)
-        }
-    }
-
-    #[test]
-    fn exif_reads_are_capped() {
-        // Un « x.jpg » forgé commençant par II*\0 : kamadak-exif lirait tout.
-        let mut v = Virtual { pos: 0, len: 256 * 1024 * 1024, read: 0 };
-        {
-            let capped = Capped::new(&mut v, EXIF_READ_LIMIT).unwrap();
-            let _ = exif::Reader::new().read_from_container(&mut BufReader::new(capped));
-        }
-        assert!(v.read <= EXIF_READ_LIMIT, "{} octets lus", v.read);
-        assert!(v.read > 0);
-
-        // Comportement du lecteur tronqué : fin au plafond, Seek conservé.
-        let mut c = Capped::new(std::io::Cursor::new(vec![7u8; 100]), 10).unwrap();
-        let mut all = Vec::new();
-        c.read_to_end(&mut all).unwrap();
-        assert_eq!(all.len(), 10);
-        assert_eq!(c.seek(SeekFrom::End(-4)).unwrap(), 6);
-        assert_eq!(c.read(&mut [0u8; 32]).unwrap(), 4);
-        assert_eq!(c.seek(SeekFrom::Start(50)).unwrap(), 50);
-        assert_eq!(c.read(&mut [0u8; 32]).unwrap(), 0, "au-delà du plafond : fin de fichier");
     }
 
     #[test]

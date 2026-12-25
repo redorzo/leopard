@@ -11,7 +11,7 @@
 
 use crate::proto::{CHUNK_SIZE, kind};
 use ferrite_core::Progress;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -156,14 +156,29 @@ pub fn spawn_writer(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "plus de données qu'annoncé"));
             }
             hasher.update(&raw);
-            file.write_all(&raw)?;
+            ferrite_core::sparse::write(&mut file, &raw)?;
             if let Some(p) = &progress {
                 p.add_bytes(raw.len() as u64);
             }
         }
+        ferrite_core::sparse::finish(&mut file)?;
         Ok(WriterResult { hash: *hasher.finalize().as_bytes(), bytes: total, file })
     });
     (tx, join)
+}
+
+/// Le fichier a-t-il un droit d'exécution ?
+pub fn is_exec(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    md.is_file() && md.permissions().mode() & 0o111 != 0
+}
+
+/// Ajoute le droit d'exécution là où la lecture est permise (`rw-r--r--` →
+/// `rwxr-xr-x`). Jamais setuid, setgid ni sticky.
+pub fn add_exec(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    file.set_permissions(std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2)))
 }
 
 fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {

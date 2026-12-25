@@ -69,7 +69,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Taille maximale d'un message de la poignée de main (avant authentification).
 const MAX_AUTH_MSG: usize = 16 * 1024;
 /// Requêtes traitées en même temps par session ; les suivantes attendent.
-pub const MAX_REQUESTS_PER_SESSION: usize = 32;
+/// Le client en envoie jusqu'à 128 + 8 (petits et gros fichiers) : sur une
+/// liaison Internet de 20 ms, c'est ce qui permet de copier des milliers de
+/// petits fichiers à la vitesse de la ligne. Le plafond global des opérations
+/// lourdes (`handlers::MAX_HEAVY_OPS`) protège toujours le serveur.
+pub const MAX_REQUESTS_PER_SESSION: usize = 160;
 
 /// Identité d'une session authentifiée.
 pub struct Session {
@@ -201,6 +205,23 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
             }
         }
     });
+
+    // Index des médias et miniatures préparés en tâche de fond.
+    if state.cfg.prepare_on_start {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut names: Vec<String> = st.shares.keys().cloned().collect();
+            names.sort();
+            for name in names {
+                let (s, n2) = (st.clone(), name.clone());
+                let t = std::time::Instant::now();
+                match tokio::task::spawn_blocking(move || handlers::prepare_share(&s, &n2)).await {
+                    Ok(Some(n)) => info!("partage « {name} » : {n} photos et vidéos indexées en {:.1} s", t.elapsed().as_secs_f64()),
+                    _ => info!("partage « {name} » : indexation impossible"),
+                }
+            }
+        });
+    }
 
     let task = tokio::spawn(accept_loop(endpoint.clone(), state.clone()));
     Ok(Running { endpoint, fingerprint: fp, local_addr, state, task })

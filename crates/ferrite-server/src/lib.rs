@@ -9,6 +9,8 @@ pub mod config;
 pub mod fsutil;
 pub mod guard;
 pub mod handlers;
+pub mod heif;
+pub mod imgmeta;
 pub mod maintenance;
 pub mod media;
 pub mod server;

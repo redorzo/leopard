@@ -61,12 +61,28 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         runs: u32,
     },
+    /// Mesure les miniatures d'un dossier distant : génération (1er passage) puis cache.
+    BenchThumbs {
+        url: String,
+        /// Côté maximal demandé, en pixels.
+        #[arg(long, default_value_t = 256)]
+        max: u32,
+        /// Miniatures demandées en parallèle (l'app Photos en demande 8).
+        #[arg(long, short = 'j', default_value_t = 8)]
+        parallel: usize,
+        /// Dossier où enregistrer les miniatures reçues (pour les examiner).
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Mesure seulement la liste des médias (pas de miniatures).
+        #[arg(long)]
+        list_only: bool,
+    },
 }
 
 #[derive(clap::Args)]
 struct NetOpts {
-    /// Fichiers en parallèle.
-    #[arg(long, short = 'j', default_value_t = 32)]
+    /// Petits fichiers en parallèle (les gros fichiers en ont 8 au plus).
+    #[arg(long, short = 'j', default_value_t = 128)]
     parallel: usize,
     /// Compression : auto, on, off.
     #[arg(long, default_value = "auto")]
@@ -122,6 +138,7 @@ async fn main() -> Result<()> {
             let p = Arc::new(Progress::new());
             let job = transfer::download(c.clone(), share, vec![link.path.clone()], dest, opts.to_options()?, false, p.clone());
             run_with_progress(job, &p).await?;
+            print_stats(&c);
             c.close();
         }
         Cmd::Put { mut args, opts } => {
@@ -132,6 +149,7 @@ async fn main() -> Result<()> {
             let p = Arc::new(Progress::new());
             let job = transfer::upload(c.clone(), items, share, link.path.clone(), opts.to_options()?, false, p.clone());
             run_with_progress(job, &p).await?;
+            print_stats(&c);
             c.close();
         }
         Cmd::Rm { url } => {
@@ -158,8 +176,93 @@ async fn main() -> Result<()> {
             println!("{}", store::identity()?.public_key_string());
         }
         Cmd::BenchList { dir, runs } => bench_list(&dir, runs)?,
+        Cmd::BenchThumbs { url, max, parallel, save, list_only } => {
+            let (link, share) = remote(&url)?;
+            let c = open(&link).await?;
+            bench_thumbs(&c, &share, &link.path, max, if list_only { 0 } else { parallel }, save).await?;
+            c.close();
+        }
     }
     Ok(())
+}
+
+async fn bench_thumbs(c: &Arc<Client>, share: &str, path: &str, max: u32, parallel: usize, save: Option<PathBuf>) -> Result<()> {
+    let t = Instant::now();
+    let items = c.media(share, path).await?;
+    println!("{} médias listés en {}", items.len(), ms(t.elapsed()));
+    if parallel == 0 {
+        return Ok(());
+    }
+    if let Some(d) = &save {
+        std::fs::create_dir_all(d)?;
+    }
+    for pass in ["1er passage (génération)", "2e passage (cache)"] {
+        let sem = Arc::new(tokio::sync::Semaphore::new(parallel));
+        let start = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for (i, it) in items.iter().enumerate() {
+            let permit = sem.clone().acquire_owned().await?;
+            let (c, share, p, save) = (c.clone(), share.to_string(), it.path.clone(), save.clone());
+            let base = if path.is_empty() { p.clone() } else { format!("{}/{p}", path.trim_end_matches('/')) };
+            set.spawn(async move {
+                let _permit = permit;
+                let t = Instant::now();
+                let r = c.thumbnail(&share, &base, max).await;
+                let dt = t.elapsed();
+                if let (Ok((_, bytes)), Some(d)) = (&r, &save) {
+                    let _ = std::fs::write(d.join(format!("{i:04}-{}.jpg", p.replace('/', "_"))), bytes);
+                }
+                let ext = p.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+                (ext, dt, r.map(|(_, b)| b.len()).map_err(|e| format!("{p} : {e:#}")))
+            });
+        }
+        let mut lat = Vec::new();
+        let (mut bytes, mut errors) = (0usize, Vec::new());
+        // Par type de fichier : latences des réussites, nombre d'échecs.
+        let mut by_ext: std::collections::BTreeMap<String, (Vec<Duration>, usize)> = Default::default();
+        while let Some(r) = set.join_next().await {
+            let (ext, dt, res) = r?;
+            let e = by_ext.entry(ext).or_default();
+            match res {
+                Ok(n) => {
+                    lat.push(dt);
+                    e.0.push(dt);
+                    bytes += n;
+                }
+                Err(err) => {
+                    e.1 += 1;
+                    errors.push(err);
+                }
+            }
+        }
+        let total = start.elapsed();
+        lat.sort();
+        let pct = |q: f64| lat.get(((lat.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or_default();
+        println!(
+            "{pass} : {} miniatures en {} ({:.0}/s), {} en moyenne, latence médiane {} / 95 % {}",
+            lat.len(),
+            ms(total),
+            lat.len() as f64 / total.as_secs_f64().max(1e-9),
+            format_size(bytes as u64 / lat.len().max(1) as u64),
+            ms(pct(0.5)),
+            ms(pct(0.95)),
+        );
+        for (ext, (l, failed)) in by_ext.iter_mut() {
+            l.sort();
+            let p50 = l.get(l.len().saturating_sub(1) / 2).copied().unwrap_or_default();
+            let p95 = l.get(((l.len() as f64 - 1.0) * 0.95).round().max(0.0) as usize).copied().unwrap_or_default();
+            println!("    {ext:>5} : {:>6} ok, {failed:>4} échecs, médiane {:>8}, 95 % {:>8}", l.len(), ms(p50), ms(p95));
+        }
+        for e in errors.iter().take(5) {
+            eprintln!("  ✘ {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Durée lisible à la milliseconde près.
+fn ms(d: Duration) -> String {
+    if d.as_secs_f64() >= 1.0 { format!("{:.2} s", d.as_secs_f64()) } else { format!("{} ms", d.as_millis()) }
 }
 
 fn remote(url: &str) -> Result<(Link, String)> {
@@ -198,6 +301,13 @@ async fn open(link: &Link) -> Result<Arc<Client>> {
             }
             Err(e) => return Err(e.into()),
         }
+    }
+}
+
+/// `FERRITE_STATS=1` : statistiques QUIC détaillées après un transfert (diagnostic).
+fn print_stats(c: &Client) {
+    if std::env::var_os("FERRITE_STATS").is_some() {
+        eprintln!("{:#?}", c.stats());
     }
 }
 
