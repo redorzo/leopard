@@ -57,11 +57,13 @@ open -a Ferrite --args ~/Downloads "ferrite://nas.local/photos/2025"
 
 ## L'app Ferrite
 
+Ferrite ressemble au Finder : barre latérale (Favoris, Emplacements, Serveurs Ferrite), barre d'outils unifiée avec les feux tricolores, vraies icônes du système (dossiers spéciaux, apps, types de fichiers), noms localisés, colonnes Nom / Date de modification / Taille / Type, barre du chemin et barre d'état, présentation par liste ou par icônes (⌘1 / ⌘2), thème clair ou sombre selon le système, couleur d'accentuation de macOS. Ce qu'il fait en plus :
+
 - **Double panneau** (désactivable) : une copie, c'est F5. Un déplacement, F6. Glisser-déposer entre les panneaux, vers la barre latérale ou depuis le Finder.
 - **Local et distant dans la même interface** : un partage du serveur se parcourt comme un dossier. Copier du Mac vers le serveur, du serveur vers le Mac, déplacer, renommer, supprimer, créer des dossiers.
 - **File de transferts** : débit en direct, temps restant, fichiers ignorés, erreurs détaillées, annulation. Les fichiers identiques déjà présents à l'arrivée sont reconnus et ignorés.
 - **Listing instantané** : `getattrlistbulk` (un seul appel système pour des centaines d'entrées), liste virtualisée (100 000 fichiers ne ralentissent pas l'affichage), tri naturel (« photo 2 » avant « photo 10 »).
-- **Recherche** : le champ « Filtrer » filtre à la frappe ; **Entrée** cherche dans tous les sous-dossiers, en local comme sur le serveur. Taper un chemin (`/…` ou `~/…`) puis Entrée y va directement.
+- **Recherche** : le champ « Rechercher » de la barre d'outils filtre à la frappe ; **Entrée** cherche dans tous les sous-dossiers, en local comme sur le serveur. Taper un chemin (`/…` ou `~/…`) puis Entrée y va directement.
 - **Coup d'œil** (Espace), ouverture d'un fichier distant (téléchargé dans le cache puis ouvert), Corbeille pour le local, volumes et disques externes dans la barre latérale.
 - **Conflits** : « garder les deux » intelligent (les fichiers identiques sont ignorés, les autres renommés « nom 2 »), remplacer, ou ignorer. Réglable dans **Réglages**, avec le parallélisme, la compression et la reprise.
 
@@ -80,12 +82,13 @@ open -a Ferrite --args ~/Downloads "ferrite://nas.local/photos/2025"
 | F2 | Renommer |
 | ⇧⌘N | Nouveau dossier |
 | ⌘⌫ | Mettre à la corbeille (supprimer sur un serveur, avec confirmation) |
-| ⌘F, ⇧⌘G | Filtrer / aller au dossier |
+| ⌘F, ⇧⌘G | Rechercher / aller au dossier |
+| ⌘1 / ⌘2 | Présentation par icônes / par liste |
 | ⌘R | Actualiser |
 | ⇧⌘. | Afficher les fichiers cachés |
 | lettres | Sauter au fichier qui commence ainsi |
 
-Les mêmes actions sont dans la barre sous les panneaux et dans le menu contextuel (clic droit).
+Les mêmes actions sont dans le menu contextuel (clic droit) et dans le menu « … » de la barre d'outils.
 
 ---
 

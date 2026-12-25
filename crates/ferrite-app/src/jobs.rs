@@ -86,21 +86,48 @@ impl Job {
         let frac = if total > 0 { done as f32 / total as f32 } else if phase == Phase::Done { 1.0 } else { 0.0 };
 
         ui.horizontal(|ui| {
-            let (icon, color) = match phase {
-                Phase::Done => ("✔", Color32::from_rgb(52, 199, 89)),
-                Phase::Failed => ("⚠", Color32::from_rgb(255, 159, 10)),
-                Phase::Cancelled => ("■", Color32::from_gray(140)),
-                _ => ("⇅", ui.visuals().selection.bg_fill),
-            };
-            ui.label(RichText::new(icon).color(color).strong());
-            ui.label(RichText::new(&self.title).strong());
+            // Pastille d'état dessinée (les symboles Unicode manquent dans SF Pro).
+            let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+            let (c, p) = (r.center(), ui.painter());
+            let white = egui::Stroke::new(1.6, Color32::WHITE);
+            match phase {
+                Phase::Done => {
+                    p.circle_filled(c, 7.5, Color32::from_rgb(52, 199, 89));
+                    p.line_segment([c + egui::vec2(-3.4, 0.2), c + egui::vec2(-1.0, 2.6)], white);
+                    p.line_segment([c + egui::vec2(-1.0, 2.6), c + egui::vec2(3.6, -2.4)], white);
+                }
+                Phase::Failed => {
+                    p.circle_filled(c, 7.5, Color32::from_rgb(255, 159, 10));
+                    p.line_segment([c + egui::vec2(0.0, -3.6), c + egui::vec2(0.0, 1.0)], white);
+                    p.circle_filled(c + egui::vec2(0.0, 3.4), 1.0, Color32::WHITE);
+                }
+                Phase::Cancelled => {
+                    p.circle_filled(c, 7.5, Color32::from_gray(140));
+                    p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(5.0, 5.0)), 1.0, Color32::WHITE);
+                }
+                _ => egui::Spinner::new().size(14.0).paint_at(ui, r),
+            }
+            ui.label(RichText::new(&self.title).font(crate::theme::font(13.0, crate::theme::Weight::Semibold)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.running() {
                     if ui.small_button("Annuler").clicked() {
                         self.progress.cancel();
                     }
-                } else if ui.small_button("✕").on_hover_text("Retirer de la liste").clicked() {
-                    action = JobUiAction::Remove;
+                } else {
+                    // Bouton rond « × », comme dans les fenêtres de progression de macOS.
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                    let resp = resp.on_hover_text("Retirer de la liste");
+                    let p = ui.painter();
+                    let fg = ui.visuals().weak_text_color();
+                    if resp.hovered() {
+                        p.circle_filled(r.center(), 9.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    let (c, s) = (r.center(), egui::Stroke::new(1.4, fg));
+                    p.line_segment([c + egui::vec2(-3.5, -3.5), c + egui::vec2(3.5, 3.5)], s);
+                    p.line_segment([c + egui::vec2(3.5, -3.5), c + egui::vec2(-3.5, 3.5)], s);
+                    if resp.clicked() {
+                        action = JobUiAction::Remove;
+                    }
                 }
                 if errors > 0 {
                     let label = format!("{errors} erreur(s)");

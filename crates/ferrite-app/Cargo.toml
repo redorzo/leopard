@@ -22,3 +22,12 @@ eframe = "0.38"
 trash = "5"
 libc.workspace = true
 rayon.workspace = true
+# Intégration macOS (barre de titre, accent, icônes du Finder). Mêmes versions
+# que celles déjà tirées par winit/wgpu : rien de plus à compiler ou presque.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSFileManager", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep",
+    "NSGraphicsContext", "NSGraphics", "NSColor", "NSColorSpace", "NSToolbar", "NSWindow", "NSView", "NSResponder", "NSEvent", "NSApplication",
+] }
+raw-window-handle = "0.6"

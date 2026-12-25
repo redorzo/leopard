@@ -1,11 +1,13 @@
 //! Application : barre latérale, panneaux, transferts, dialogues.
 
-use crate::icons;
+use crate::icons::{self, Glyph};
 use crate::jobs::{After, Job, JobUiAction};
 use crate::location::Location;
-use crate::pane::{DragItems, Pane, PaneAction, PaneCtx};
+use crate::macos::{self, Icons};
+use crate::pane::{DragItems, Pane, PaneAction, PaneCtx, location_title};
 use crate::servers::{ConnState, ServerSlot};
-use crate::settings::{SavedServer, Settings};
+use crate::settings::{SavedServer, Settings, ViewMode};
+use crate::theme::{self, Pal, Weight};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Key, Modal, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
 };
@@ -94,10 +96,12 @@ pub struct FerriteApp {
     settings_open: bool,
     was_focused: bool,
     title: String,
+    icons: Icons,
 }
 
 impl FerriteApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        macos::setup_window(cc);
         crate::theme::apply(&cc.egui_ctx);
         let settings = Settings::load();
         let (tx, rx) = channel();
@@ -150,6 +154,7 @@ impl FerriteApp {
             settings_open: false,
             was_focused: true,
             title: String::new(),
+            icons: Icons::default(),
         };
         app.request_listing(0);
         app.request_listing(1);
@@ -897,57 +902,235 @@ impl FerriteApp {
 
     // ------------------------------------------------------------------- UI
 
-    fn toolbar_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("Ferrite").strong().size(15.0));
-            ui.add_space(12.0);
-            let mut dual = self.settings.dual_pane;
-            if ui.toggle_value(&mut dual, "◧ Double panneau").on_hover_text("Tab pour changer de panneau, F5/F6 copier/déplacer").changed() {
-                self.settings.dual_pane = dual;
-                if !dual {
+    /// Barre d'outils façon Finder : précédent/suivant, titre, présentations,
+    /// double panneau, transferts, menu, recherche. Glisser dans le vide
+    /// déplace la fenêtre, double-clic l'agrandit.
+    fn toolbar_ui(&mut self, ui: &mut Ui, pal: Pal) {
+        let ctx = ui.ctx().clone();
+        let rect = ui.max_rect();
+        let bg = ui.interact(rect, Id::unique("toolbar-drag"), Sense::click_and_drag());
+        if bg.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if bg.double_clicked() {
+            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+        let cy = rect.center().y;
+        let idx = self.active;
+
+        // Précédent / suivant.
+        let back = !self.panes[idx].back.is_empty();
+        let fwd = !self.panes[idx].fwd.is_empty();
+        let (nav, resps) = capsule(
+            ui,
+            pal,
+            pos2(rect.left() + 10.0, cy),
+            &[Btn::new(Glyph::ChevronLeft, "Précédent (⌘[)").enabled(back), Btn::new(Glyph::ChevronRight, "Suivant (⌘])").enabled(fwd)],
+            true,
+        );
+        match clicked(&resps) {
+            Some(0) => self.handle_pane_action(idx, PaneAction::Back),
+            Some(1) => self.handle_pane_action(idx, PaneAction::Forward),
+            _ => {}
+        }
+
+        // À droite : recherche, menu, transferts, double panneau, présentations.
+        let mut right = rect.right() - 12.0;
+        let search_w = (rect.width() * 0.22).clamp(120.0, 210.0);
+        let search = egui::Rect::from_min_max(pos2(right - search_w, cy - 16.0), pos2(right, cy + 16.0));
+        self.search_field(ui, pal, search);
+        right = search.left() - 10.0;
+
+        let (more_rect, more) = capsule_at_right(ui, pal, right, cy, &[Btn::new(Glyph::Ellipsis, "Plus d'options")]);
+        right = more_rect.left() - 10.0;
+        egui::Popup::menu(&more[0])
+            .id(Id::unique("more-menu"))
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(240.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .show(|ui| self.more_menu(ui));
+
+        let running: Vec<&Job> = self.jobs.iter().filter(|j| j.running()).collect();
+        let frac = if running.is_empty() {
+            None
+        } else {
+            let (d, t) = running.iter().fold((0u64, 0u64), |(d, t), j| {
+                (d + j.progress.done_bytes.load(Ordering::Relaxed), t + j.progress.total_bytes.load(Ordering::Relaxed))
+            });
+            Some(if t == 0 { 0.0 } else { d as f32 / t as f32 })
+        };
+        let dual = self.settings.dual_pane;
+        let view = self.settings.views[idx];
+        let mut btns = vec![Btn::new(Glyph::Dual, "Double panneau : copier d'un côté à l'autre (Tab, F5, F6)").on(dual)];
+        if !self.jobs.is_empty() {
+            btns.push(Btn::new(Glyph::Transfers, "Transferts").on(self.settings.show_transfers).progress(frac));
+        }
+        let (tools_rect, resps) = capsule_at_right(ui, pal, right, cy, &btns);
+        right = tools_rect.left() - 10.0;
+        match clicked(&resps) {
+            Some(0) => {
+                self.settings.dual_pane = !dual;
+                if dual {
                     self.active = 0;
                 }
                 self.settings.save();
             }
-            let mut hidden = self.settings.show_hidden;
-            if ui.toggle_value(&mut hidden, "Fichiers cachés").on_hover_text("⌘⇧.").changed() {
-                self.settings.show_hidden = hidden;
+            Some(1) => {
+                self.settings.show_transfers = !self.settings.show_transfers;
                 self.settings.save();
             }
-            let running = self.jobs.iter().filter(|j| j.running()).count();
-            let label = if running > 0 { format!("⇅ Transferts ({running})") } else { "⇅ Transferts".into() };
-            let mut show = self.settings.show_transfers;
-            if ui.toggle_value(&mut show, label).changed() {
-                self.settings.show_transfers = show;
-                self.settings.save();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("⚙ Réglages").clicked() {
-                    self.settings_open = !self.settings_open;
-                }
-                if ui.button("＋ Se connecter…").clicked() {
-                    self.connect = Some(ConnectDialog { input: String::new(), name: String::new(), error: None, focus: true });
-                }
-            });
-        });
+            _ => {}
+        }
+        let (views_rect, resps) = capsule_at_right(
+            ui,
+            pal,
+            right,
+            cy,
+            &[
+                Btn::new(Glyph::Grid, "Présentation par icônes (⌘1)").on(view == ViewMode::Icons),
+                Btn::new(Glyph::List, "Présentation par liste (⌘2)").on(view == ViewMode::List),
+            ],
+        );
+        match clicked(&resps) {
+            Some(0) => self.set_view(idx, ViewMode::Icons),
+            Some(1) => self.set_view(idx, ViewMode::List),
+            _ => {}
+        }
+
+        // Titre : dossier du panneau actif.
+        let title_left = nav.right() + 14.0;
+        let title_rect = egui::Rect::from_min_max(pos2(title_left, rect.top()), pos2(views_rect.left() - 12.0, rect.bottom()));
+        if title_rect.width() > 30.0 {
+            let title = location_title(&self.panes[idx].loc);
+            let galley = ui.painter().layout_no_wrap(title, theme::font(15.0, Weight::Bold), pal.text);
+            ui.painter().with_clip_rect(title_rect).galley(pos2(title_left, cy - galley.size().y / 2.0), galley, pal.text);
+        }
     }
 
-    fn sidebar_item(&mut self, ui: &mut Ui, label: &str, target: Option<Location>, paint: impl Fn(&egui::Painter, egui::Rect)) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    /// Champ « Rechercher » : filtre le dossier à la frappe, Entrée cherche
+    /// dans les sous-dossiers, un chemin (`/…`, `~/…`) puis Entrée y va.
+    fn search_field(&mut self, ui: &mut Ui, pal: Pal, r: egui::Rect) {
+        let idx = self.active;
+        let p = ui.painter().clone();
+        let id = Id::unique(("search", idx));
+        let focused = ui.memory(|m| m.has_focus(id));
+        p.rect_filled(r, CornerRadius::same(16), pal.capsule);
+        p.rect_stroke(r, CornerRadius::same(16), egui::Stroke::new(1.0, if focused { pal.accent } else { pal.capsule_stroke }), egui::StrokeKind::Inside);
+        icons::glyph(&p, egui::Rect::from_center_size(pos2(r.left() + 17.0, r.center().y), vec2(14.0, 14.0)), Glyph::Search, pal.text2);
+        let edit_rect = egui::Rect::from_min_max(pos2(r.left() + 30.0, r.top() + 7.0), pos2(r.right() - 26.0, r.bottom() - 6.0));
+        let show_hidden = self.settings.show_hidden;
+        let pane = &mut self.panes[idx];
+        let resp = ui.put(
+            edit_rect,
+            egui::TextEdit::singleline(&mut pane.filter)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .hint_text(RichText::new("Rechercher").color(pal.text3))
+                .font(FontId::proportional(13.0))
+                .desired_width(edit_rect.width()),
+        );
+        if pane.focus_filter {
+            resp.request_focus();
+            pane.focus_filter = false;
+        }
+        if resp.changed() {
+            pane.rebuild_view(show_hidden);
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            pane.filter.clear();
+            pane.rebuild_view(show_hidden);
+            resp.surrender_focus();
+        }
+        if !pane.filter.is_empty() {
+            let x = egui::Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0));
+            let xr = ui.interact(x, Id::unique(("search-clear", idx)), Sense::click());
+            p.circle_filled(x.center(), 7.0, if xr.hovered() { pal.text2 } else { pal.text3 });
+            let c = x.center();
+            let s = egui::Stroke::new(1.4, pal.capsule);
+            p.line_segment([c + vec2(-2.6, -2.6), c + vec2(2.6, 2.6)], s);
+            p.line_segment([c + vec2(2.6, -2.6), c + vec2(-2.6, 2.6)], s);
+            if xr.clicked() {
+                pane.filter.clear();
+                pane.rebuild_view(show_hidden);
+            }
+        }
+        if resp.has_focus() || resp.gained_focus() {
+            self.panes[idx].selected.clear();
+        }
+        if enter {
+            let q = self.panes[idx].filter.trim().to_string();
+            if !q.is_empty() {
+                self.handle_pane_action(idx, PaneAction::Search(q));
+            }
+        }
+    }
+
+    fn more_menu(&mut self, ui: &mut Ui) {
+        let idx = self.active;
+        if ui.add_enabled(self.panes[idx].loc.is_container(), egui::Button::new("Nouveau dossier").shortcut_text("⇧⌘N")).clicked() {
+            self.handle_pane_action(idx, PaneAction::NewFolder);
+        }
+        if ui.button("Se connecter à un serveur…").clicked() {
+            self.connect = Some(ConnectDialog { input: String::new(), name: String::new(), error: None, focus: true });
+        }
+        ui.separator();
+        let label = if self.settings.show_hidden { "Masquer les fichiers invisibles" } else { "Afficher les fichiers invisibles" };
+        if ui.add(egui::Button::new(label).shortcut_text("⇧⌘.")).clicked() {
+            self.handle_pane_action(idx, PaneAction::ToggleHidden);
+        }
+        if ui.add(egui::Button::new("Actualiser").shortcut_text("⌘R")).clicked() {
+            self.handle_pane_action(idx, PaneAction::Refresh);
+        }
+        if self.settings.views[idx] == ViewMode::Icons {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Taille des icônes");
+                let mut s = self.settings.icon_size;
+                if ui.add(egui::Slider::new(&mut s, 32.0..=128.0).show_value(false)).changed() {
+                    self.settings.icon_size = s.round();
+                    self.settings.save();
+                }
+            });
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("Réglages…").shortcut_text("⌘,")).clicked() {
+            self.settings_open = true;
+        }
+    }
+
+    fn set_view(&mut self, idx: usize, view: ViewMode) {
+        if self.settings.views[idx] != view {
+            self.settings.views[idx] = view;
+            self.settings.save();
+        }
+    }
+
+    fn sidebar_item(&mut self, ui: &mut Ui, pal: Pal, label: &str, target: Option<Location>, glyph: Glyph, badge: Option<Color32>) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let item = rect.shrink2(vec2(10.0, 0.0));
         let active_loc = &self.panes[self.active].loc;
         let current = target.as_ref().is_some_and(|t| t == active_loc);
         let p = ui.painter();
         if current {
-            p.rect_filled(rect, CornerRadius::same(5), ui.visuals().widgets.inactive.bg_fill);
+            p.rect_filled(item, CornerRadius::same(8), pal.sidebar_sel);
         } else if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(5), ui.visuals().widgets.hovered.weak_bg_fill);
+            p.rect_filled(item, CornerRadius::same(8), pal.hover);
         }
         let dnd = target.as_ref().is_some_and(Location::is_container) && resp.dnd_hover_payload::<DragItems>().is_some();
         if dnd {
-            p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+            p.rect_stroke(item, CornerRadius::same(8), Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
         }
-        paint(p, egui::Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 4.0), vec2(16.0, 16.0)));
-        p.with_clip_rect(rect).text(pos2(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), ui.visuals().text_color());
+        let icon = egui::Rect::from_center_size(pos2(item.left() + 19.0, item.center().y), vec2(17.0, 17.0));
+        icons::glyph(p, icon, glyph, pal.sidebar_icon);
+        if let Some(c) = badge {
+            p.circle_filled(icon.right_bottom() + vec2(0.0, -1.0), 4.2, pal.sidebar);
+            icons::status_dot(p, icon.right_bottom() + vec2(0.0, -1.0), c);
+        }
+        let font = if current { theme::font(13.0, Weight::Semibold) } else { FontId::proportional(13.0) };
+        p.with_clip_rect(item).text(pos2(item.left() + 36.0, item.center().y), Align2::LEFT_CENTER, label, font, pal.text);
         if let Some(t) = &target {
             if resp.clicked() {
                 self.navigate(self.active, t.clone());
@@ -962,48 +1145,66 @@ impl FerriteApp {
         resp
     }
 
-    fn sidebar_ui(&mut self, ui: &mut Ui) {
+    fn sidebar_ui(&mut self, ui: &mut Ui, pal: Pal) {
         if self.volumes_at.elapsed() > Duration::from_secs(3) {
             self.volumes = list_volumes();
             self.volumes_at = Instant::now();
         }
+        // Bande du haut (boutons de fenêtre) : sert à déplacer la fenêtre.
+        let top = egui::Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), macos::TOOLBAR_H));
+        let drag = ui.interact(top, Id::unique("sidebar-drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        ui.add_space(macos::TOOLBAR_H + 2.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            section(ui, "Favoris");
+            ui.spacing_mut().item_spacing.y = 2.0;
+            section(ui, pal, "Favoris");
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
             let user = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Départ".into());
-            self.sidebar_item(ui, &user, Some(Location::Local(home.clone())), |p, r| icons::home(p, r, icons::FOLDER_BLUE));
-            for (label, dir) in [
-                ("Bureau", dirs::desktop_dir()),
-                ("Documents", dirs::document_dir()),
-                ("Téléchargements", dirs::download_dir()),
-                ("Images", dirs::picture_dir()),
-                ("Applications", Some(PathBuf::from("/Applications"))),
-            ] {
+            let fav: [(&str, Option<PathBuf>, Glyph); 8] = [
+                ("Applications", Some(PathBuf::from("/Applications")), Glyph::Applications),
+                ("Bureau", dirs::desktop_dir(), Glyph::Desktop),
+                ("Documents", dirs::document_dir(), Glyph::Documents),
+                ("Téléchargements", dirs::download_dir(), Glyph::Downloads),
+                (&user, Some(home.clone()), Glyph::Home),
+                ("Images", dirs::picture_dir(), Glyph::Pictures),
+                ("Vidéos", dirs::video_dir(), Glyph::Movies),
+                ("Musique", dirs::audio_dir(), Glyph::Music),
+            ];
+            for (label, dir, glyph) in fav {
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
-                    self.sidebar_item(ui, label, Some(Location::Local(d)), |p, r| icons::folder(p, r, icons::FOLDER_BLUE));
+                    self.sidebar_item(ui, pal, label, Some(Location::Local(d)), glyph, None);
                 }
             }
 
-            ui.add_space(8.0);
-            section(ui, "Emplacements");
-            self.sidebar_item(ui, "Macintosh HD", Some(Location::Local(PathBuf::from("/"))), |p, r| icons::drive(p, r, Color32::from_gray(150)));
+            ui.add_space(10.0);
+            section(ui, pal, "Emplacements");
+            let root_name = macos::display_name(Path::new("/")).unwrap_or_else(|| "Macintosh HD".into());
+            self.sidebar_item(ui, pal, &root_name, Some(Location::Local(PathBuf::from("/"))), Glyph::Drive, None);
             for (name, path) in self.volumes.clone() {
-                self.sidebar_item(ui, &name, Some(Location::Local(path)), |p, r| icons::drive(p, r, Color32::from_rgb(255, 159, 10)));
+                let resp = self.sidebar_item(ui, pal, &name, Some(Location::Local(path.clone())), Glyph::ExternalDrive, None);
+                // Bouton d'éjection, comme dans le Finder.
+                let ej = egui::Rect::from_center_size(pos2(resp.rect.right() - 26.0, resp.rect.center().y), vec2(18.0, 18.0));
+                let ejr = ui.interact(ej, Id::unique(("eject", &name)), Sense::click()).on_hover_text("Éjecter");
+                if resp.hovered() || ejr.hovered() {
+                    icons::glyph(ui.painter(), ej.shrink(3.0), Glyph::Eject, if ejr.hovered() { pal.text } else { pal.text3 });
+                }
+                if ejr.clicked() {
+                    spawn_detached("diskutil", &["eject".as_ref(), path.as_os_str()]);
+                    self.toast(format!("Éjection de « {name} »…"), false);
+                }
             }
 
-            ui.add_space(8.0);
-            section(ui, "Serveurs");
+            ui.add_space(10.0);
+            section(ui, pal, "Serveurs Ferrite");
             for i in 0..self.servers.len() {
                 if self.servers[i].removed {
                     continue;
                 }
                 let name = self.servers[i].name.clone();
                 let color = self.servers[i].status_color();
-                let resp = self.sidebar_item(ui, &name, Some(Location::ServerHome { server: i }), move |p, r| {
-                    icons::server(p, r, Color32::from_gray(130));
-                    icons::status_dot(p, r.right_bottom() + vec2(-1.0, -2.0), color);
-                });
+                let resp = self.sidebar_item(ui, pal, &name, Some(Location::ServerHome { server: i }), Glyph::Server, Some(color));
                 let status = self.servers[i].status_text();
                 let resp = resp.on_hover_text(format!("{}\n{}", self.servers[i].host, status));
                 resp.context_menu(|ui| {
@@ -1022,51 +1223,15 @@ impl FerriteApp {
                     }
                 });
             }
-            ui.add_space(4.0);
-            if ui.add(egui::Button::new(RichText::new("＋ Se connecter à un serveur…").small()).frame(false)).clicked() {
+            let resp = self.sidebar_item(ui, pal, "Se connecter…", None, Glyph::Plus, None);
+            if resp.clicked() {
                 self.connect = Some(ConnectDialog { input: String::new(), name: String::new(), error: None, focus: true });
             }
+            ui.add_space(8.0);
         });
     }
 
-    /// Barre d'actions sous les panneaux (comme les touches de fonction d'un
-    /// gestionnaire double panneau) : tout reste faisable à la souris.
-    fn action_bar_ui(&mut self, ui: &mut Ui) {
-        let idx = self.active;
-        let has_sel = !self.panes[idx].selected.is_empty();
-        let dual = self.settings.dual_pane;
-        let mut act = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let b = |ui: &mut Ui, enabled: bool, key: &str, label: &str| {
-                ui.add_enabled(enabled, egui::Button::new(RichText::new(format!("{key}  {label}")).size(12.0)).min_size(vec2(0.0, 22.0)))
-                    .clicked()
-            };
-            if b(ui, dual && has_sel, "F5", "Copier →") {
-                act = Some(PaneAction::TransferToOther { mv: false });
-            }
-            if b(ui, dual && has_sel, "F6", "Déplacer →") {
-                act = Some(PaneAction::TransferToOther { mv: true });
-            }
-            if b(ui, self.panes[idx].loc.is_container(), "⇧⌘N", "Nouveau dossier") {
-                act = Some(PaneAction::NewFolder);
-            }
-            if b(ui, self.panes[idx].selected.len() == 1, "F2", "Renommer") {
-                act = self.panes[idx].selected.iter().next().cloned().map(PaneAction::Rename);
-            }
-            if b(ui, has_sel, "⌘⌫", if self.panes[idx].loc.is_local() { "Corbeille" } else { "Supprimer" }) {
-                act = Some(PaneAction::Delete);
-            }
-            if b(ui, true, "⌘R", "Actualiser") {
-                act = Some(PaneAction::Refresh);
-            }
-        });
-        if let Some(a) = act {
-            self.handle_pane_action(idx, a);
-        }
-    }
-
-    fn panes_ui(&mut self, ui: &mut Ui) {
+    fn panes_ui(&mut self, ui: &mut Ui, pal: Pal) {
         let rect = ui.available_rect_before_wrap();
         let names = self.server_names();
         let modal_open = self.connect.is_some()
@@ -1080,11 +1245,22 @@ impl FerriteApp {
         if dual && keyboard_ok && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
             self.active = 1 - self.active;
         }
+        if keyboard_ok {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Num1)) {
+                self.set_view(self.active, ViewMode::Icons);
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Num2)) {
+                self.set_view(self.active, ViewMode::List);
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
+                self.settings_open = true;
+            }
+        }
         let count = if dual { 2 } else { 1 };
         let w = rect.width() / count as f32;
         for i in 0..count {
             let r = egui::Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
-            let r = if dual { r.shrink2(vec2(2.0, 0.0)) } else { r };
+            let r = if dual && i == 0 { r.with_max_x(r.right() - 0.5) } else { r };
             self.pane_rects[i] = r;
             let pc = PaneCtx {
                 idx: i,
@@ -1093,44 +1269,54 @@ impl FerriteApp {
                 show_hidden: self.settings.show_hidden,
                 server_names: &names,
                 dual,
+                view: self.settings.views[i],
+                icon_size: self.settings.icon_size,
+                pal,
             };
-            let actions = ui.scope_builder(UiBuilder::new().max_rect(r).id_salt(("pane", i)), |ui| self.panes[i].ui(ui, &pc)).inner;
+            let icons = &mut self.icons;
+            let actions = ui.scope_builder(UiBuilder::new().max_rect(r).id_salt(("pane", i)), |ui| self.panes[i].ui(ui, &pc, icons)).inner;
             for a in actions {
                 self.handle_pane_action(i, a);
             }
         }
         if dual {
             let x = rect.left() + w;
-            ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], ui.visuals().widgets.noninteractive.bg_stroke);
-        }
-        if !dual {
+            ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, pal.sep));
+            // Panneau actif : fin liseré d'accent en haut.
+            let a = self.pane_rects[self.active];
+            ui.painter().line_segment([a.left_top() + vec2(0.0, 0.5), a.right_top() + vec2(0.0, 0.5)], Stroke::new(2.0, pal.accent.gamma_multiply(0.85)));
+        } else {
             self.pane_rects[1] = egui::Rect::NOTHING;
         }
     }
 
-    fn transfers_ui(&mut self, ui: &mut Ui) {
+    fn transfers_ui(&mut self, ui: &mut Ui, pal: Pal) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Transferts").strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new("Transferts").font(theme::font(13.0, Weight::Semibold)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Effacer les terminés").clicked() {
+                if ui.small_button("Masquer").clicked() {
+                    self.settings.show_transfers = false;
+                }
+                if self.jobs.iter().any(|j| !j.running()) && ui.small_button("Effacer les terminés").clicked() {
                     self.jobs.retain(Job::running);
                 }
             });
         });
-        ui.separator();
-        if self.jobs.is_empty() {
-            ui.label(RichText::new("Aucun transfert. Glissez des fichiers entre les panneaux, ou F5 pour copier vers l'autre panneau.").weak());
-            return;
-        }
+        ui.add_space(2.0);
         let mut remove = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for job in self.jobs.iter_mut().rev() {
-                ui.group(|ui| {
+                let r = ui.available_rect_before_wrap();
+                ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, pal.sep));
+                ui.add_space(6.0);
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if let JobUiAction::Remove = job.ui(ui) {
                         remove = Some(job.id);
                     }
                 });
+                ui.add_space(6.0);
             }
         });
         if let Some(id) = remove {
@@ -1143,7 +1329,7 @@ impl FerriteApp {
         if let Some(mut d) = self.connect.take() {
             let mut keep = true;
             let mut submit = false;
-            let resp = Modal::new(Id::unique("connect")).show(ctx, |ui| {
+            let resp = sheet(ctx, "connect").show(ctx, |ui| {
                 ui.set_width(460.0);
                 ui.heading("Se connecter à un serveur Ferrite");
                 ui.add_space(6.0);
@@ -1161,15 +1347,10 @@ impl FerriteApp {
                 if let Some(e) = &d.error {
                     ui.colored_label(Color32::from_rgb(255, 69, 58), e);
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Annuler").clicked() {
-                        keep = false;
-                    }
-                    if ui.add_enabled(!d.input.trim().is_empty(), egui::Button::new("Se connecter")).clicked() {
-                        submit = true;
-                    }
-                });
+                ui.add_space(14.0);
+                let (cancel, ok) = sheet_buttons(ui, "Se connecter", !d.input.trim().is_empty(), false);
+                keep &= !cancel;
+                submit |= ok;
             });
             if resp.should_close() {
                 keep = false;
@@ -1190,7 +1371,7 @@ impl FerriteApp {
             let mut choice = None;
             let name = self.servers[t.server].name.clone();
             let host = self.servers[t.server].host.clone();
-            Modal::new(Id::unique("trust")).show(ctx, |ui| {
+            sheet(ctx, "trust").show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.heading(format!("Première connexion à « {name} »"));
                 ui.add_space(6.0);
@@ -1199,15 +1380,12 @@ impl FerriteApp {
                 ui.label(RichText::new(t.fp.short()).monospace().size(15.0).strong());
                 ui.add_space(4.0);
                 ui.label(RichText::new("Comparez-la avec la sortie de `ferrite-server fingerprint` sur le serveur. Une fois acceptée, toute empreinte différente sera refusée.").weak());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Annuler").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button(RichText::new("Faire confiance et se connecter").strong()).clicked() {
-                        choice = Some(true);
-                    }
-                });
+                ui.add_space(14.0);
+                match sheet_buttons(ui, "Faire confiance et se connecter", true, false) {
+                    (true, _) => choice = Some(false),
+                    (_, true) => choice = Some(true),
+                    _ => {}
+                }
             });
             match choice {
                 Some(true) => {
@@ -1225,13 +1403,15 @@ impl FerriteApp {
         // Alerte de sécurité : aucun contournement possible ici.
         if let Some((title, msg)) = self.alert.take() {
             let mut close = false;
-            Modal::new(Id::unique("alert")).show(ctx, |ui| {
+            sheet(ctx, "alert").show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.label(RichText::new(format!("⛔ {title}")).color(Color32::from_rgb(255, 69, 58)).strong().size(16.0));
+                ui.label(RichText::new(title.as_str()).color(Color32::from_rgb(255, 69, 58)).font(theme::font(16.0, Weight::Bold)));
                 ui.add_space(6.0);
                 ui.label(msg.as_str());
-                ui.add_space(8.0);
-                close = ui.button("Fermer").clicked();
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(egui::Button::new(RichText::new("Fermer").color(Color32::WHITE)).fill(macos::accent()).min_size(vec2(90.0, 26.0))).clicked();
+                });
             });
             if !close {
                 self.alert = Some((title, msg));
@@ -1242,7 +1422,7 @@ impl FerriteApp {
         if let Some((name, reason)) = self.denied.take() {
             let mut close = false;
             let pk = self.identity.as_ref().map(|i| i.public_key_string()).unwrap_or_default();
-            let resp = Modal::new(Id::unique("denied")).show(ctx, |ui| {
+            let resp = sheet(ctx, "denied").show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.heading(format!("Accès refusé par « {name} »"));
                 ui.add_space(6.0);
@@ -1255,8 +1435,10 @@ impl FerriteApp {
                         ui.ctx().copy_text(pk.clone());
                     }
                 });
-                ui.add_space(8.0);
-                close = ui.button("Fermer").clicked();
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(egui::Button::new(RichText::new("Fermer").color(Color32::WHITE)).fill(macos::accent()).min_size(vec2(90.0, 26.0))).clicked();
+                });
             });
             if !close && !resp.should_close() {
                 self.denied = Some((name, reason));
@@ -1266,7 +1448,7 @@ impl FerriteApp {
         // Renommer.
         if let Some(mut d) = self.rename.take() {
             let mut done = None;
-            let resp = Modal::new(Id::unique("rename")).show(ctx, |ui| {
+            let resp = sheet(ctx, "rename").show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.heading("Renommer");
                 ui.add_space(6.0);
@@ -1278,15 +1460,12 @@ impl FerriteApp {
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     done = Some(true);
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Annuler").clicked() {
-                        done = Some(false);
-                    }
-                    if ui.button("Renommer").clicked() {
-                        done = Some(true);
-                    }
-                });
+                ui.add_space(14.0);
+                match sheet_buttons(ui, "Renommer", !d.new.trim().is_empty(), false) {
+                    (true, _) => done = Some(false),
+                    (_, true) => done = Some(true),
+                    _ => {}
+                }
             });
             match done {
                 Some(true) => self.do_rename(d),
@@ -1299,7 +1478,7 @@ impl FerriteApp {
         // Suppression distante : définitive, donc confirmée.
         if let Some(c) = self.confirm_delete.take() {
             let mut choice = None;
-            let resp = Modal::new(Id::unique("delete")).show(ctx, |ui| {
+            let resp = sheet(ctx, "delete").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.heading("Supprimer du serveur ?");
                 ui.add_space(6.0);
@@ -1308,15 +1487,12 @@ impl FerriteApp {
                     n => format!("ces {n} éléments"),
                 };
                 ui.label(format!("{what} sera supprimé définitivement du serveur (pas de corbeille)."));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Annuler").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button(RichText::new("Supprimer").color(Color32::from_rgb(255, 69, 58))).clicked() {
-                        choice = Some(true);
-                    }
-                });
+                ui.add_space(14.0);
+                match sheet_buttons(ui, "Supprimer", true, true) {
+                    (true, _) => choice = Some(false),
+                    (_, true) => choice = Some(true),
+                    _ => {}
+                }
             });
             match choice {
                 Some(true) => {
@@ -1460,7 +1636,7 @@ impl FerriteApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = format!("{} — Ferrite", self.panes[self.active].loc.name());
+        let title = format!("{} — Ferrite", location_title(&self.panes[self.active].loc));
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1468,9 +1644,55 @@ impl FerriteApp {
     }
 }
 
+#[cfg(debug_assertions)]
+impl FerriteApp {
+    /// Auto-test des clics (voir `macos::post_test_clicks`) : journalise les
+    /// appuis reçus par egui sur la sortie d'erreur.
+    fn self_test(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // « x,y » : clic ; « x,y>x2,y2 » : glisser-déposer. Séparés par « ; ».
+        let Ok(spec) = std::env::var("FERRITE_TEST_CLICKS") else { return };
+        let parse = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?)));
+        let gestures: Vec<((f64, f64), Option<(f64, f64)>)> = spec
+            .split(';')
+            .filter_map(|g| match g.split_once('>') {
+                Some((a, b)) => Some((parse(a)?, Some(parse(b)?))),
+                None => Some((parse(g)?, None)),
+            })
+            .collect();
+        // Un geste toutes les 40 images : déplacement, appui, (glisser), relâchement.
+        let f = ctx.cumulative_frame_nr();
+        if f >= 40 {
+            let (i, step) = (((f - 40) / 40) as usize, (f - 40) % 40);
+            if let Some(&((x, y), to)) = gestures.get(i) {
+                let (tx, ty) = to.unwrap_or((x, y));
+                match step {
+                    0 => macos::post_test_event(frame, 0, x, y),
+                    6 => macos::post_test_event(frame, 1, x, y),
+                    8..=28 if to.is_some() => {
+                        let t = (step - 8) as f64 / 20.0;
+                        macos::post_test_event(frame, 3, x + (tx - x) * t, y + (ty - y) * t);
+                    }
+                    32 => macos::post_test_event(frame, 2, tx, ty),
+                    _ => {}
+                }
+            }
+        }
+        ctx.input(|i| {
+            for e in &i.events {
+                if let egui::Event::PointerButton { pos, pressed, .. } = e {
+                    eprintln!("test : appui {} à ({:.0}, {:.0})", if *pressed { "bas" } else { "haut" }, pos.x, pos.y);
+                }
+            }
+        });
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
 impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(debug_assertions)]
+        self.self_test(&ctx, _frame);
         self.handle_events();
         self.tick_jobs();
 
@@ -1485,26 +1707,30 @@ impl eframe::App for FerriteApp {
         }
         self.was_focused = focused;
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.set_height(30.0);
-            self.toolbar_ui(ui);
-        });
-        egui::Panel::left("sidebar").resizable(true).default_size(200.0).min_size(150.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            self.sidebar_ui(ui);
-        });
-        if self.settings.show_transfers {
-            egui::Panel::bottom("transfers").resizable(true).default_size(210.0).min_size(80.0).show(ui, |ui| {
-                ui.add_space(4.0);
-                self.transfers_ui(ui);
-            });
+        let pal = theme::pal(&ctx);
+        self.icons.begin_frame();
+        // Barre latérale sur toute la hauteur (boutons de fenêtre compris),
+        // puis barre d'outils, transferts et panneaux à droite, comme le Finder.
+        egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(220.0)
+            .size_range(170.0..=340.0)
+            .frame(egui::Frame::NONE.fill(pal.sidebar))
+            .show(ui, |ui| self.sidebar_ui(ui, pal));
+        egui::Panel::top("toolbar")
+            .exact_size(macos::TOOLBAR_H)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(pal.toolbar))
+            .show(ui, |ui| self.toolbar_ui(ui, pal));
+        if self.settings.show_transfers && !self.jobs.is_empty() {
+            egui::Panel::bottom("transfers")
+                .resizable(true)
+                .default_size(170.0)
+                .size_range(70.0..=420.0)
+                .frame(egui::Frame::NONE.fill(pal.toolbar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 2 }))
+                .show(ui, |ui| self.transfers_ui(ui, pal));
         }
-        egui::Panel::bottom("actions").show(ui, |ui| {
-            ui.add_space(3.0);
-            self.action_bar_ui(ui);
-            ui.add_space(1.0);
-        });
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ctx.global_style().visuals.panel_fill)).show(ui, |ui| self.panes_ui(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg)).show(ui, |ui| self.panes_ui(ui, pal));
 
         self.dialogs_ui(&ctx);
         self.toasts_ui(&ctx);
@@ -1515,9 +1741,104 @@ impl eframe::App for FerriteApp {
 
 // ------------------------------------------------------------------ utilitaires
 
-fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(2.0);
-    ui.label(RichText::new(title).small().strong().weak());
+/// Feuille modale façon macOS : marges généreuses, coins arrondis.
+fn sheet(ctx: &egui::Context, id: &str) -> Modal {
+    Modal::new(Id::unique(id)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22).corner_radius(14))
+}
+
+/// Boutons d'une feuille : à droite, l'action principale en couleur.
+/// Renvoie (annuler, valider).
+fn sheet_buttons(ui: &mut Ui, primary: &str, enabled: bool, destructive: bool) -> (bool, bool) {
+    let mut out = (false, false);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let fill = if destructive { Color32::from_rgb(255, 69, 58) } else { macos::accent() };
+        let b = egui::Button::new(RichText::new(primary).color(Color32::WHITE)).fill(fill).min_size(vec2(96.0, 26.0));
+        out.1 = ui.add_enabled(enabled, b).clicked();
+        out.0 = ui.add(egui::Button::new("Annuler").min_size(vec2(84.0, 26.0))).clicked();
+    });
+    out
+}
+
+/// Titre de section de la barre latérale (« Favoris », « Emplacements »).
+fn section(ui: &mut Ui, pal: Pal, title: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 18.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, theme::font(11.0, Weight::Semibold), pal.text3);
+}
+
+/// Bouton d'une capsule de la barre d'outils.
+struct Btn {
+    glyph: Glyph,
+    tip: &'static str,
+    enabled: bool,
+    on: bool,
+    /// Bouton à deux états (présentation, double panneau…).
+    toggle: bool,
+    progress: Option<f32>,
+}
+
+impl Btn {
+    fn new(glyph: Glyph, tip: &'static str) -> Self {
+        Btn { glyph, tip, enabled: true, on: false, toggle: false, progress: None }
+    }
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self.toggle = true;
+        self
+    }
+    fn progress(mut self, progress: Option<f32>) -> Self {
+        self.progress = progress;
+        self
+    }
+}
+
+const CAP_H: f32 = 32.0;
+const SEG_W: f32 = 38.0;
+
+/// Groupe de boutons en capsule, comme dans la barre d'outils du Finder.
+fn capsule(ui: &mut Ui, pal: Pal, left_center: egui::Pos2, btns: &[Btn], dividers: bool) -> (egui::Rect, Vec<egui::Response>) {
+    let w = SEG_W * btns.len() as f32 + 4.0;
+    let r = egui::Rect::from_min_size(pos2(left_center.x, left_center.y - CAP_H / 2.0), vec2(w, CAP_H));
+    let p = ui.painter().clone();
+    p.rect_filled(r, CornerRadius::same(16), pal.capsule);
+    p.rect_stroke(r, CornerRadius::same(16), Stroke::new(1.0, pal.capsule_stroke), egui::StrokeKind::Inside);
+    let mut out = Vec::with_capacity(btns.len());
+    for (i, b) in btns.iter().enumerate() {
+        let seg = egui::Rect::from_min_size(pos2(r.left() + 2.0 + SEG_W * i as f32, r.top() + 2.0), vec2(SEG_W, CAP_H - 4.0));
+        let sense = if b.enabled { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(seg, Id::unique(("capsule", b.tip)), sense).on_hover_text(b.tip);
+        resp.widget_info(|| {
+            if b.toggle { egui::WidgetInfo::selected(egui::Role::Button, b.enabled, b.on, b.tip) } else { egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, b.tip) }
+        });
+        if b.on {
+            p.rect_filled(seg, CornerRadius::same(14), pal.capsule_on);
+        } else if resp.hovered() && b.enabled {
+            p.rect_filled(seg, CornerRadius::same(14), pal.capsule_hover);
+        }
+        if dividers && i > 0 {
+            p.line_segment([seg.left_top() + vec2(0.0, 7.0), seg.left_bottom() + vec2(0.0, -7.0)], Stroke::new(1.0, pal.capsule_stroke));
+        }
+        let color = if b.enabled { pal.text } else { pal.text3.gamma_multiply(0.7) };
+        icons::glyph(&p, egui::Rect::from_center_size(seg.center(), vec2(16.0, 16.0)), b.glyph, color);
+        if let Some(f) = b.progress {
+            icons::progress_ring(&p, seg.center(), 10.5, f, Color32::TRANSPARENT, pal.accent);
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        out.push(resp);
+    }
+    (r, out)
+}
+
+fn capsule_at_right(ui: &mut Ui, pal: Pal, right: f32, cy: f32, btns: &[Btn]) -> (egui::Rect, Vec<egui::Response>) {
+    let w = SEG_W * btns.len() as f32 + 4.0;
+    capsule(ui, pal, pos2(right - w, cy), btns, false)
+}
+
+fn clicked(resps: &[egui::Response]) -> Option<usize> {
+    resps.iter().position(egui::Response::clicked)
 }
 
 fn list_volumes() -> Vec<(String, PathBuf)> {
@@ -1528,13 +1849,25 @@ fn list_volumes() -> Vec<(String, PathBuf)> {
         .filter(|e| {
             // On masque l'alias du disque système (« Macintosh HD » → /).
             let dev = std::fs::metadata(e.path()).map(|m| std::os::unix::fs::MetadataExt::dev(&m)).ok();
-            dev.is_some() && dev != root_dev
+            dev.is_some() && dev != root_dev && browsable(&e.path())
         })
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .filter(|(n, _)| !n.starts_with('.'))
         .collect();
     v.sort();
     v
+}
+
+/// Comme le Finder : les volumes montés « nobrowse » (Recovery, VM…) sont masqués.
+fn browsable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY : chemin C valide, structure de sortie initialisée.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    st.f_flags & libc::MNT_DONTBROWSE as u32 == 0
 }
 
 fn io_message(e: &std::io::Error) -> String {

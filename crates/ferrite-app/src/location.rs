@@ -116,7 +116,7 @@ impl Location {
             }
             Location::Search { base, query } => {
                 let mut v = base.breadcrumb(server_name);
-                v.push((format!("🔍 {query}"), self.clone()));
+                v.push((format!("Recherche « {query} »"), self.clone()));
                 v
             }
         }

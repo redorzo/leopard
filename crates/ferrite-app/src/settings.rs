@@ -11,12 +11,24 @@ pub struct SavedServer {
     pub host: String,
 }
 
+/// Présentation d'un panneau, comme les boutons de présentation du Finder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Icons,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub show_hidden: bool,
     pub dual_pane: bool,
     pub show_transfers: bool,
+    /// Présentation de chaque panneau (gauche, droit).
+    pub views: [ViewMode; 2],
+    /// Taille des icônes en présentation par icônes (points).
+    pub icon_size: f32,
     /// Fichiers copiés en parallèle lors d'une copie locale.
     pub local_threads: usize,
     /// Dossiers ouverts au dernier lancement (panneaux gauche et droit).
@@ -32,6 +44,8 @@ impl Default for Settings {
             show_hidden: false,
             dual_pane: true,
             show_transfers: true,
+            views: [ViewMode::List; 2],
+            icon_size: 64.0,
             local_threads: 8,
             last_paths: Vec::new(),
             transfer: TransferOptions::default(),
