@@ -194,7 +194,8 @@ impl Pane {
 
     pub fn rebuild_view(&mut self, show_hidden: bool) {
         self.view_hidden = show_hidden;
-        let needle = self.filter.to_lowercase();
+        // Un chemin en cours de saisie (« aller au dossier ») ne filtre pas la liste.
+        let needle = if self.filter.starts_with('/') || self.filter.starts_with('~') { String::new() } else { self.filter.to_lowercase() };
         let searching = matches!(self.loc, Location::Search { .. });
         let mut view: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
@@ -324,13 +325,14 @@ impl Pane {
     fn header_ui(&mut self, ui: &mut Ui, pc: &PaneCtx, actions: &mut Vec<PaneAction>) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.add_enabled(!self.back.is_empty(), egui::Button::new("‹").frame(false)).on_hover_text("Précédent (⌘[)").clicked() {
+            let nav = |t: &str| egui::Button::new(RichText::new(t).size(17.0)).frame(false).min_size(vec2(24.0, 24.0));
+            if ui.add_enabled(!self.back.is_empty(), nav("‹")).on_hover_text("Précédent (⌘[)").clicked() {
                 actions.push(PaneAction::Back);
             }
-            if ui.add_enabled(!self.fwd.is_empty(), egui::Button::new("›").frame(false)).on_hover_text("Suivant (⌘])").clicked() {
+            if ui.add_enabled(!self.fwd.is_empty(), nav("›")).on_hover_text("Suivant (⌘])").clicked() {
                 actions.push(PaneAction::Forward);
             }
-            if ui.add_enabled(self.loc.parent().is_some(), egui::Button::new("↑").frame(false)).on_hover_text("Dossier parent (⌘↑)").clicked() {
+            if ui.add_enabled(self.loc.parent().is_some(), nav("↑")).on_hover_text("Dossier parent (⌘↑)").clicked() {
                 actions.push(PaneAction::Up);
             }
             ui.add_space(6.0);
@@ -373,7 +375,7 @@ impl Pane {
             let resp = ui.add(
                 TextEdit::singleline(&mut self.filter)
                     .id(id)
-                    .hint_text("Filtrer — Entrée : partout")
+                    .hint_text("Filtrer · Entrée : partout · / : aller à")
                     .desired_width(filter_w),
             );
             if self.focus_filter {
@@ -773,6 +775,14 @@ impl Pane {
                         }
                         Key::V if cmd && m.alt => actions.push(PaneAction::Paste { mv: true }),
                         Key::F if cmd => self.focus_filter = true,
+                        // « Aller au dossier » : on pré-remplit le chemin courant.
+                        Key::G if cmd && m.shift => {
+                            self.filter = match &self.loc {
+                                Location::Local(p) => format!("{}/", p.display()).replace("//", "/"),
+                                _ => "/".into(),
+                            };
+                            self.focus_filter = true;
+                        }
                         Key::N if cmd && m.shift => actions.push(PaneAction::NewFolder),
                         Key::R if cmd => actions.push(PaneAction::Refresh),
                         Key::Period if cmd && m.shift => actions.push(PaneAction::ToggleHidden),

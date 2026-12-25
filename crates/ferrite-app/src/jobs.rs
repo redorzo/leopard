@@ -125,11 +125,16 @@ impl Job {
             }
         } else {
             let secs = self.finished.unwrap().duration_since(self.started).as_secs_f64();
-            parts.push(format!("terminé en {} ({} en moyenne)", format_duration(secs), format_rate(self.average_rate())));
+            if skipped > 0 && skipped >= files.0 {
+                // Rien n'a circulé : un débit n'aurait aucun sens.
+                parts.push(format!("déjà à jour (vérifié en {})", format_duration(secs)));
+            } else {
+                parts.push(format!("terminé en {} ({} en moyenne)", format_duration(secs), format_rate(self.average_rate())));
+            }
         }
-        parts.push(format!("{}/{} fichiers", files.0, files.1));
+        parts.push(format!("{}/{} {}", files.0, files.1, if files.1 > 1 { "fichiers" } else { "fichier" }));
         if skipped > 0 {
-            parts.push(format!("{skipped} identiques ignorés"));
+            parts.push(if skipped > 1 { format!("{skipped} identiques ignorés") } else { "1 identique ignoré".into() });
         }
         if self.running() {
             let cur = p.current();

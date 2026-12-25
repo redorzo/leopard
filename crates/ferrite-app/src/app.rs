@@ -108,12 +108,16 @@ impl FerriteApp {
             .iter()
             .map(|s| ServerSlot::new(s.name.clone(), s.host.clone(), known.get(&s.host)))
             .collect();
+        // Arguments : `Ferrite [CHEMIN|ferrite://…] [CHEMIN|ferrite://…]`, un par panneau.
+        let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn")).take(2).collect();
+        let arg_dir = |i: usize| {
+            let a = args.get(i).filter(|a| !a.to_ascii_lowercase().starts_with("ferrite://"))?;
+            let p = std::fs::canonicalize(a).ok()?;
+            Some(if p.is_dir() { p } else { p.parent()?.to_path_buf() })
+        };
         let start = |i: usize| {
-            settings
-                .last_paths
-                .get(i)
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
+            arg_dir(i)
+                .or_else(|| settings.last_paths.get(i).map(PathBuf::from).filter(|p| p.is_dir()))
                 .map(Location::Local)
                 .unwrap_or_else(Location::home)
         };
@@ -149,6 +153,15 @@ impl FerriteApp {
         };
         app.request_listing(0);
         app.request_listing(1);
+        for (i, a) in args.iter().enumerate() {
+            if a.to_ascii_lowercase().starts_with("ferrite://") {
+                app.active = i;
+                if let Err(e) = app.open_link(a, "") {
+                    app.toast(format!("Lien invalide : {e}"), true);
+                }
+            }
+        }
+        app.active = 0;
         app
     }
 
@@ -463,6 +476,24 @@ impl FerriteApp {
                 // Comme le Finder : déplacement par défaut sur le même volume, copie sinon.
                 let mv = !alt && (mv || same_volume(&items, &target));
                 self.transfer(items, target, mv);
+            }
+            PaneAction::Search(query) if query.starts_with('/') || query.starts_with('~') => {
+                // « Aller au dossier » : un chemin tapé dans le champ de filtre.
+                let path = match query.strip_prefix('~') {
+                    Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches('/')),
+                    None => PathBuf::from(&query),
+                };
+                if path.is_dir() {
+                    self.panes[idx].filter.clear();
+                    self.navigate(idx, Location::Local(path));
+                } else if path.is_file() {
+                    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    self.panes[idx].filter.clear();
+                    self.navigate(idx, Location::Local(parent));
+                    self.panes[idx].reselect = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                } else {
+                    self.toast(format!("Dossier introuvable : {}", path.display()), true);
+                }
             }
             PaneAction::Search(query) => {
                 let base = match &self.panes[idx].loc {
@@ -998,6 +1029,43 @@ impl FerriteApp {
         });
     }
 
+    /// Barre d'actions sous les panneaux (comme les touches de fonction d'un
+    /// gestionnaire double panneau) : tout reste faisable à la souris.
+    fn action_bar_ui(&mut self, ui: &mut Ui) {
+        let idx = self.active;
+        let has_sel = !self.panes[idx].selected.is_empty();
+        let dual = self.settings.dual_pane;
+        let mut act = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let b = |ui: &mut Ui, enabled: bool, key: &str, label: &str| {
+                ui.add_enabled(enabled, egui::Button::new(RichText::new(format!("{key}  {label}")).size(12.0)).min_size(vec2(0.0, 22.0)))
+                    .clicked()
+            };
+            if b(ui, dual && has_sel, "F5", "Copier →") {
+                act = Some(PaneAction::TransferToOther { mv: false });
+            }
+            if b(ui, dual && has_sel, "F6", "Déplacer →") {
+                act = Some(PaneAction::TransferToOther { mv: true });
+            }
+            if b(ui, self.panes[idx].loc.is_container(), "⇧⌘N", "Nouveau dossier") {
+                act = Some(PaneAction::NewFolder);
+            }
+            if b(ui, self.panes[idx].selected.len() == 1, "F2", "Renommer") {
+                act = self.panes[idx].selected.iter().next().cloned().map(PaneAction::Rename);
+            }
+            if b(ui, has_sel, "⌘⌫", if self.panes[idx].loc.is_local() { "Corbeille" } else { "Supprimer" }) {
+                act = Some(PaneAction::Delete);
+            }
+            if b(ui, true, "⌘R", "Actualiser") {
+                act = Some(PaneAction::Refresh);
+            }
+        });
+        if let Some(a) = act {
+            self.handle_pane_action(idx, a);
+        }
+    }
+
     fn panes_ui(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
         let names = self.server_names();
@@ -1426,11 +1494,16 @@ impl eframe::App for FerriteApp {
             self.sidebar_ui(ui);
         });
         if self.settings.show_transfers {
-            egui::Panel::bottom("transfers").resizable(true).default_size(170.0).min_size(80.0).show(ui, |ui| {
+            egui::Panel::bottom("transfers").resizable(true).default_size(210.0).min_size(80.0).show(ui, |ui| {
                 ui.add_space(4.0);
                 self.transfers_ui(ui);
             });
         }
+        egui::Panel::bottom("actions").show(ui, |ui| {
+            ui.add_space(3.0);
+            self.action_bar_ui(ui);
+            ui.add_space(1.0);
+        });
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ctx.global_style().visuals.panel_fill)).show(ui, |ui| self.panes_ui(ui));
 
         self.dialogs_ui(&ctx);

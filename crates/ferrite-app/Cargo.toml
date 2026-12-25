@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "Ferrite"
+name = "ferrite-app"  # pas « Ferrite » : sur APFS (insensible à la casse) il écraserait la CLI « ferrite »
 path = "src/main.rs"
 
 [dependencies]

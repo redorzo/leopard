@@ -1,0 +1,77 @@
+# Ferrite Server — unité systemd durcie (Linux : NAS, VPS, Raspberry Pi…).
+#
+# Installation :
+#   sudo useradd --system --home /var/lib/ferrite-server --shell /usr/sbin/nologin ferrite
+#   sudo install -m 755 ferrite-server /usr/local/bin/
+#   sudo -u ferrite FERRITE_DIR=/var/lib/ferrite-server \
+#        ferrite-server init --share photos=/srv/ferrite/photos --public-host fichiers.example.org
+#   sudo install -m 644 deploy/ferrite-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ferrite-server
+#   sudo -u ferrite FERRITE_DIR=/var/lib/ferrite-server ferrite-server invite --user moi --share '*'
+#
+# Pare-feu : ouvrir le port UDP 7744 (QUIC), par exemple
+#   sudo ufw allow 7744/udp        ou        sudo firewall-cmd --add-port=7744/udp --permanent
+#
+# Les partages doivent être listés dans ReadWritePaths (ou ReadOnlyPaths pour
+# un partage en lecture seule) : tout le reste du système est invisible ou
+# en lecture seule pour le service.
+
+[Unit]
+Description=Ferrite Server (partage de fichiers QUIC chiffré)
+Documentation=file:///usr/local/share/doc/ferrite/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ferrite
+Group=ferrite
+Environment=FERRITE_DIR=/var/lib/ferrite-server
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/ferrite-server run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# Données du serveur (config, certificat, utilisateurs, miniatures).
+StateDirectory=ferrite-server
+StateDirectoryMode=0700
+UMask=0027
+
+# À adapter : dossiers partagés.
+ReadWritePaths=/srv/ferrite
+
+# Beaucoup de transferts parallèles.
+LimitNOFILE=65536
+
+# --- Durcissement -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+# Port 7744 > 1024 : aucune capacité nécessaire.
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module
+SystemCallErrorNumber=EPERM
+# Pas de MemoryDenyWriteExecute : ffmpeg (miniatures vidéo) peut en avoir besoin.
+
+[Install]
+WantedBy=multi-user.target

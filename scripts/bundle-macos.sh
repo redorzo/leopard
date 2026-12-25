@@ -23,7 +23,7 @@ fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$TARGET_DIR/Ferrite" "$APP/Contents/MacOS/Ferrite"
+cp "$TARGET_DIR/ferrite-app" "$APP/Contents/MacOS/Ferrite"
 cp "$TARGET_DIR/ferrite-server" "$DIST/ferrite-server"
 cp "$TARGET_DIR/ferrite" "$DIST/ferrite"
 
