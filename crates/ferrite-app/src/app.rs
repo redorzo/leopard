@@ -850,11 +850,8 @@ impl FerriteApp {
                             p.error = Some(e);
                             p.entries.clear();
                             p.rebuild_view(show_hidden);
-                            if let Some(s) = p.loc.server() {
-                                if self.servers[s].client().is_none() && matches!(self.servers[s].state, ConnState::Connected(_)) {
-                                    self.servers[s].state = ConnState::Disconnected;
-                                }
-                            }
+                            // Connexion perdue : le serveur reste « connecté »,
+                            // la prochaine action se reconnecte toute seule.
                         }
                     }
                 }

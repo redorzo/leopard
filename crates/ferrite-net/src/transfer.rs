@@ -5,7 +5,7 @@
 //! Ferrite : 32 fichiers en vol en permanence sur des flux QUIC indépendants →
 //! la latence est payée ~300 fois au lieu de 25 000.
 
-use crate::client::{Client, is_not_found};
+use crate::client::{Client, RECONNECT_WINDOW, is_not_found};
 use crate::delta;
 use crate::paths;
 use crate::proto::{RemoteError, WriteMode};
@@ -223,7 +223,7 @@ async fn download_inner(
                 // d'un transfert différentiel.
                 let basis = (delta::eligible(t.size) && std::fs::metadata(&t.local).is_ok_and(|m| m.is_file() && delta::eligible(m.len()))).then(|| t.local.clone());
                 let basis = basis.as_deref().map(|b| (b, t.size));
-                let res = retry(&progress, || fetch(&client, &share, &t.remote, &path, compress, opts.resume, &progress, basis)).await;
+                let res = retry(&client, &progress, || fetch(&client, &share, &t.remote, &path, compress, opts.resume, &progress, basis)).await;
                 match res {
                     Ok(()) => progress.file_done(),
                     Err(e) if progress.is_cancelled() => drop(e),
@@ -304,31 +304,53 @@ where
 }
 
 /// Relance un transfert de fichier :
-/// - jusqu'à 5 fois si le serveur est saturé (`Busy`), avec attente croissante ;
+/// - si la connexion a été perdue (serveur redémarré ou planté, réseau coupé,
+///   Mac en veille) : attend le retour du serveur jusqu'à
+///   [`RECONNECT_WINDOW`], se reconnecte, puis reprend le fichier là où il
+///   s'était arrêté (les partiels sont gardés des deux côtés) ;
+/// - si le serveur est saturé (`Busy`), ou qu'un ancien envoi du même fichier
+///   n'est pas encore libéré après une coupure : attente croissante
+///   (0,5 s → 15 s, une minute au total) ;
 /// - une fois si la vérification d'intégrité échoue. C'est le cas d'une reprise
-///   sur un fichier modifié depuis l'interruption : le partiel périmé vient
-///   d'être supprimé, la seconde tentative repart de zéro au lieu d'échouer.
-async fn retry<F, Fut>(progress: &Progress, mut op: F) -> Result<()>
+///   sur un fichier modifié depuis l'interruption, ou d'un partiel abîmé par un
+///   plantage du serveur : il vient d'être supprimé, la tentative suivante
+///   repart de zéro au lieu d'échouer.
+async fn retry<F, Fut>(client: &Client, progress: &Progress, mut op: F) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     use crate::proto::ErrorCode;
     let mut delay = std::time::Duration::from_millis(500);
-    let (mut busy, mut integrity) = (0, false);
+    let (mut busy, mut integrity, mut lost) = (0, false, 0);
     loop {
+        let id = client.conn_id();
         match op().await {
             Err(e) if progress.is_cancelled() => return Err(e),
-            Err(e) if has_code(&e, ErrorCode::Busy) && busy < 5 => {
+            Err(e) if lost < MAX_RECONNECTS && client.connection_lost(id) => {
+                lost += 1;
+                progress.set_current("Serveur injoignable : reconnexion…");
+                if !client.reconnect_after(id, RECONNECT_WINDOW, &|| progress.is_cancelled()).await {
+                    return Err(e.context("serveur injoignable"));
+                }
+                (busy, integrity, delay) = (0, false, std::time::Duration::from_millis(500));
+            }
+            Err(e) if has_code(&e, ErrorCode::Busy) && busy < 8 => {
                 busy += 1;
                 tokio::time::sleep(delay).await;
-                delay *= 2;
+                delay = (delay * 2).min(std::time::Duration::from_secs(15));
             }
-            Err(e) if has_code(&e, ErrorCode::Integrity) && !integrity => integrity = true,
+            Err(e) if has_code(&e, ErrorCode::Integrity) && !integrity => {
+                integrity = true;
+                client.note_restart();
+            }
             other => return other,
         }
     }
 }
+
+/// Coupures successives tolérées pour un même fichier.
+const MAX_RECONNECTS: u32 = 10;
 
 fn has_code(e: &anyhow::Error, code: crate::proto::ErrorCode) -> bool {
     e.downcast_ref::<crate::proto::RemoteError>().is_some_and(|r| r.code == code)
@@ -618,7 +640,7 @@ async fn upload_inner(
                 // Reprise pour les gros fichiers seulement : les petits partent
                 // en envoi direct, sans attendre le serveur (voir `upload_file`).
                 let resume = opts.resume && t.size >= BIG_FILE;
-                let res = retry(&progress, || send(&client, &t, &share, compress, resume, &progress)).await;
+                let res = retry(&client, &progress, || send(&client, &t, &share, compress, resume, &progress)).await;
                 match res {
                     Ok(()) => progress.file_done(),
                     Err(e) if progress.is_cancelled() => drop(e),

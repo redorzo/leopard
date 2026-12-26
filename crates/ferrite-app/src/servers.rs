@@ -27,9 +27,11 @@ impl ServerSlot {
         ServerSlot { name, host, fingerprint, state: ConnState::Disconnected, invite: None, removed: false }
     }
 
+    /// Client du serveur, même si sa connexion vient d'être perdue : la
+    /// prochaine requête se reconnecte toute seule (même empreinte, même clé).
     pub fn client(&self) -> Option<Arc<Client>> {
         match &self.state {
-            ConnState::Connected(c) if !c.is_closed() => Some(c.clone()),
+            ConnState::Connected(c) => Some(c.clone()),
             _ => None,
         }
     }
@@ -41,7 +43,7 @@ impl ServerSlot {
     pub fn status_color(&self) -> Color32 {
         match &self.state {
             ConnState::Connected(c) if !c.is_closed() => Color32::from_rgb(52, 199, 89),
-            ConnState::Connecting => Color32::from_rgb(255, 159, 10),
+            ConnState::Connected(_) | ConnState::Connecting => Color32::from_rgb(255, 159, 10),
             ConnState::Failed(_) => Color32::from_rgb(255, 69, 58),
             _ => Color32::from_gray(140),
         }
@@ -52,7 +54,7 @@ impl ServerSlot {
             ConnState::Connected(c) if !c.is_closed() => {
                 format!("Connecté en tant que {} · {} ms", c.user, c.rtt().as_millis())
             }
-            ConnState::Connected(_) => "Connexion perdue".into(),
+            ConnState::Connected(_) => "Serveur injoignable : reconnexion automatique à la prochaine action".into(),
             ConnState::Connecting => "Connexion…".into(),
             ConnState::Failed(e) => format!("Échec : {e}"),
             ConnState::Disconnected => "Déconnecté".into(),

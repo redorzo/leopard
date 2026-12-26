@@ -580,6 +580,7 @@ fn warm_thumbnails(state: Arc<State>, share_name: String, base: PathBuf, items: 
         let items = Arc::new(items);
         let mut set = tokio::task::JoinSet::new();
         for (i, size) in jobs {
+            crate::memguard::wait_for_memory().await;
             let Ok(permit) = state.thumbs.background.clone().acquire_owned().await else { break };
             let (state, items, share_name, base) = (state.clone(), items.clone(), share_name.clone(), base.clone());
             set.spawn(async move {
@@ -981,6 +982,14 @@ async fn handle_write(
         let fast = !fsync && mode == WriteMode::Replace && st.publisher.replace(&sname, &full_rel, &pdir, &part, &name, &w.hash, size, &w.file)?;
         if !fast {
             publish(&pdir, &part, &name, mode)?;
+            // Relecture depuis le disque, en tâche de fond (voir `verify`).
+            // Nouvelle ouverture : un double de `w.file` garderait le verrou
+            // d'envoi tant que la relecture attend son tour.
+            if size >= crate::verify::VERIFY_MIN
+                && let (Ok(f), Ok(d)) = (pdir.open(&name), pdir.try_clone())
+            {
+                st.verifier.submit(f.into_std(), w.hash, d, name.clone(), format!("{sname}/{}", full_rel.display()));
+            }
         }
         let keep = w.file.try_clone().ok();
         drop(w.file);

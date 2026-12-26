@@ -21,17 +21,39 @@ Description=Ferrite Server (partage de fichiers QUIC chiffré)
 Documentation=file:///usr/local/share/doc/ferrite/README.md
 After=network-online.target
 Wants=network-online.target
+# Ne jamais abandonner les redémarrages (machine instable, disque lent au réveil).
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# Le serveur prévient systemd quand il écoute (READY), puis envoie un signe
+# de vie toutes les 30 s : figé, il est tué et relancé au bout d'une minute.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
 User=ferrite
 Group=ferrite
 Environment=FERRITE_DIR=/var/lib/ferrite-server
 Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/ferrite-server run
-Restart=on-failure
+# Relancé quoi qu'il arrive (plantage, mémoire, chien de garde) ; les clients
+# se reconnectent seuls et reprennent leurs copies.
+Restart=always
 RestartSec=5s
+# Après une coupure, le démarrage remet d'abord en ordre les publications
+# interrompues (relecture de gros fichiers) : on lui laisse le temps.
+TimeoutStartSec=15min
+# Arrêt propre : les clients sont prévenus tout de suite.
 TimeoutStopSec=20s
+
+# --- Mémoire ----------------------------------------------------------------
+# Ferrite (outils de miniatures compris) ne peut jamais prendre plus de la
+# moitié de la RAM : il ne fera pas tomber la machine. Il dimensionne ses
+# tampons d'après cette limite et lève le pied quand la mémoire manque.
+MemoryMax=50%
+# Si la machine manque de mémoire à cause d'un autre programme, le noyau
+# sacrifie d'abord les autres : le partage de fichiers reste debout.
+OOMScoreAdjust=-500
+ManagedOOMPreference=avoid
 
 # Données du serveur (config, certificat, utilisateurs, miniatures).
 StateDirectory=ferrite-server
@@ -57,7 +79,7 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
-ProcSubset=pid
+# Pas de ProcSubset=pid : le garde-fou mémoire lit /proc/meminfo.
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

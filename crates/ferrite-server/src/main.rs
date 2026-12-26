@@ -142,6 +142,13 @@ fn main() -> Result<()> {
             println!("  ferrite-server run");
         }
         Cmd::Run => {
+            // glibc crée jusqu'à 8 réserves mémoire par cœur (192 ici) et les
+            // rend mal au système : 4 suffisent et bornent la mémoire gardée.
+            // SAFETY : appelé avant la création de tout autre fil.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            unsafe {
+                libc::mallopt(libc::M_ARENA_MAX, 4);
+            }
             init_logging();
             let cfg = Config::load(&cfg_path).context("lancez d'abord `ferrite-server init`")?;
             // Assistant de miniatures : ce même exécutable. Sous Linux,
@@ -160,12 +167,18 @@ fn main() -> Result<()> {
                     tracing::info!("partage « {} » → {}{}", s.name, s.path.display(), if s.read_only { " (lecture seule)" } else { "" });
                 }
                 let endpoint = running.endpoint.clone();
+                ferrite_server::service::ready();
+                ferrite_server::service::spawn_watchdog();
                 tokio::select! {
                     r = running.wait() => r,
-                    _ = tokio::signal::ctrl_c() => {
+                    _ = ferrite_server::service::stop_requested() => {
+                        // Arrêt propre : les clients sont prévenus tout de suite
+                        // (ils se reconnecteront au redémarrage au lieu
+                        // d'attendre 30 s qu'une connexion muette expire).
                         tracing::info!("arrêt…");
+                        ferrite_server::service::stopping();
                         endpoint.close(0u32.into(), b"arret");
-                        endpoint.wait_idle().await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.wait_idle()).await;
                         Ok(())
                     }
                 }

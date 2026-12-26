@@ -694,3 +694,102 @@ async fn ram_and_ssd_buffers() {
     running.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+/// Redémarre le serveur (même dossier de données, donc même certificat et
+/// mêmes utilisateurs) sur la même adresse, dès que le port est libéré.
+async fn restart(cfg: Config, data_dir: &Path, old: ferrite_server::Running) -> ferrite_server::Running {
+    let addr = old.local_addr;
+    old.shutdown();
+    drop(old);
+    // Le serveur reste absent un moment, comme un NAS qui redémarre.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let cfg = Config { listen: addr.to_string(), ..cfg };
+    for _ in 0..100 {
+        match ferrite_server::start(cfg.clone(), data_dir).await {
+            Ok(r) => return r,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+    panic!("impossible de relancer le serveur sur {addr}");
+}
+
+/// Le serveur redémarre en pleine copie (plantage, mise à jour, NAS qui
+/// redémarre) : le client attend son retour, se reconnecte avec la même
+/// empreinte et reprend chaque fichier. Aucun fichier perdu ni abîmé, dans les
+/// deux sens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_survive_a_server_restart() {
+    let base = tmp("restart");
+    let share_dir = base.join("share");
+    fs::create_dir_all(&share_dir).unwrap();
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        require_address_validation: false,
+        fsync: false,
+        shares: vec![ShareConfig { name: "data".into(), path: share_dir.clone(), read_only: false }],
+        ..Config::default()
+    };
+    let data_dir = base.join("server");
+    let mut running = ferrite_server::start(cfg.clone(), &data_dir).await.unwrap();
+    let id = Identity::generate().unwrap();
+    let mut access = BTreeMap::new();
+    access.insert("data".to_string(), Access::Rw);
+    users::modify(&data_dir.join("users.toml"), |f| users::add_key(f, "bob", &id.public_key(), "test", &access)).unwrap();
+    let client = Arc::new(Client::connect(&running.local_addr.to_string(), Some(running.fingerprint), &id, None, "test").await.unwrap());
+
+    let src = base.join("local/album");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..8u64 {
+        fs::write(src.join(format!("video{i}.mov")), pseudo_random(16 << 20, 1000 + i)).unwrap();
+    }
+    for i in 0..40u64 {
+        fs::write(src.join(format!("photo{i}.jpg")), pseudo_random(300_000, i + 1)).unwrap();
+    }
+
+    // Envoi, coupé au tiers : plusieurs fichiers ont déjà un partiel.
+    let p = Arc::new(Progress::new());
+    let job = tokio::spawn(transfer::upload(client.clone(), vec![src.clone()], "data".into(), "".into(), TransferOptions::default(), false, p.clone()));
+    while p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0
+        || p.done_bytes.load(std::sync::atomic::Ordering::Relaxed) < p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) / 3
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let cut_at = p.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    running = restart(cfg.clone(), &data_dir, running).await;
+    job.await.unwrap().unwrap();
+    assert!(cut_at < p.total_bytes.load(std::sync::atomic::Ordering::Relaxed), "la coupure doit tomber en pleine copie");
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(client.reconnects() >= 1);
+    let (done, total) = (p.done_bytes.load(std::sync::atomic::Ordering::Relaxed), p.total_bytes.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(done, total, "progression de l'envoi repris : {done} / {total}");
+    for e in fs::read_dir(&src).unwrap() {
+        let e = e.unwrap();
+        assert_eq!(fs::read(e.path()).unwrap(), fs::read(share_dir.join("album").join(e.file_name())).unwrap(), "{:?}", e.file_name());
+    }
+
+    // Téléchargement, coupé de la même façon.
+    let dest = base.join("retour");
+    fs::create_dir_all(&dest).unwrap();
+    let before = client.reconnects();
+    let p = Arc::new(Progress::new());
+    let job = tokio::spawn(transfer::download(client.clone(), "data".into(), vec!["album".into()], dest.clone(), TransferOptions::default(), false, p.clone()));
+    // Coupé en plein milieu : plusieurs fichiers ont déjà un partiel.
+    while p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0
+        || p.done_bytes.load(std::sync::atomic::Ordering::Relaxed) < p.total_bytes.load(std::sync::atomic::Ordering::Relaxed) / 3
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    running = restart(cfg, &data_dir, running).await;
+    job.await.unwrap().unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(client.reconnects() > before);
+    let (done, total) = (p.done_bytes.load(std::sync::atomic::Ordering::Relaxed), p.total_bytes.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(done, total, "progression du téléchargement repris : {done} / {total}");
+    for e in fs::read_dir(&src).unwrap() {
+        let e = e.unwrap();
+        assert_eq!(fs::read(e.path()).unwrap(), fs::read(dest.join("album").join(e.file_name())).unwrap(), "{:?}", e.file_name());
+    }
+    assert!(!fs::read_dir(dest.join("album")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".ferrite-part")));
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

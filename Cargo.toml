@@ -24,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 tokio = { version = "1", features = ["full"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+# Même version que celle de quinn : générateur d'identifiants de connexion à clé fixe.
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging", "prefer-post-quantum"] }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 ring = "0.17"

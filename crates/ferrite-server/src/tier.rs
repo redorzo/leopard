@@ -13,14 +13,14 @@
 //! une coupure de courant, chaque fichier remplacé est soit la nouvelle
 //! version vérifiée, soit la précédente, jamais un mélange.
 
-use crate::fsutil;
+use crate::{fsutil, verify};
 use crate::server::Share;
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tracing::warn;
 
@@ -51,6 +51,9 @@ struct Job {
     /// Verrou sur la copie gardée : le ménage des partiels n'y touche pas.
     _hold: Option<std::fs::File>,
     note: PathBuf,
+    /// Relecture depuis le disque avant de jeter l'ancienne version (voir
+    /// `verify`) : nom publié, condensé reçu et libellé pour le journal.
+    verify: Option<([u8; 32], PathBuf, String)>,
 }
 
 pub struct Publisher {
@@ -60,6 +63,8 @@ pub struct Publisher {
     /// Dernière publication en attente par chemin.
     latest: Arc<Mutex<HashMap<PathKey, u64>>>,
     tx: mpsc::Sender<Job>,
+    /// Relire les fichiers publiés ici avant de jeter l'ancienne version.
+    pub verify: AtomicBool,
 }
 
 /// Nom caché de l'ancienne version de `name`, dans le même dossier.
@@ -82,7 +87,7 @@ impl Publisher {
             }
         })?;
         let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        Ok(Publisher { journal, next: AtomicU64::new(start), pending, latest, tx })
+        Ok(Publisher { journal, next: AtomicU64::new(start), pending, latest, tx, verify: AtomicBool::new(false) })
     }
 
     /// Publie `part` à la place de `name`, fichier existant du dossier
@@ -152,7 +157,8 @@ impl Publisher {
         let hold = pdir.open(&backup).ok().map(|f| f.into_std()).filter(|f| fsutil::try_lock_exclusive(f).unwrap_or(false));
         self.latest.lock().unwrap().insert(key.clone(), generation);
         self.pending.fetch_add(1, Ordering::Relaxed);
-        let job = Job { generation, key, file: job_file, pdir: job_dir, backup, _hold: hold, note };
+        let verify = self.verify.load(Ordering::Relaxed).then(|| (*hash, name.to_path_buf(), format!("{share}/{}", rel.display())));
+        let job = Job { generation, key, file: job_file, pdir: job_dir, backup, _hold: hold, note, verify };
         if self.tx.send(job).is_err() {
             self.pending.fetch_sub(1, Ordering::Relaxed);
         }
@@ -202,9 +208,26 @@ impl Publisher {
 /// supprime l'ancienne version gardée.
 fn finish(job: Job, latest: &Mutex<HashMap<PathKey, u64>>) {
     let durable = job.file.sync_data().is_ok() && fsutil::sync_dir_fd(&job.pdir).is_ok();
+    // Relu depuis le disque avant de jeter l'ancienne version, hors verrou
+    // (plusieurs secondes pour un gros fichier).
+    let damaged = match &job.verify {
+        Some((hash, name, _)) if durable && verify::still_named(&job.pdir, name, &job.file) => {
+            !verify::on_disk_matches(&job.file, hash).unwrap_or(true)
+        }
+        _ => false,
+    };
     let mut map = latest.lock().unwrap();
     let newest = map.get(&job.key) == Some(&job.generation);
-    if newest && durable {
+    if newest && durable && damaged {
+        // Version reçue abîmée sur le disque : mise de côté, l'ancienne revient.
+        let (_, name, label) = job.verify.as_ref().expect("vérifiée");
+        let restored = verify::quarantine(&job.pdir, name, &job.file) && job.pdir.rename(&job.backup, &job.pdir, name).is_ok();
+        tracing::error!(
+            "{label} : le fichier relu sur le disque ne correspond pas à ce qui a été reçu \
+             (erreur de mémoire vive ou de disque probable) ; {}",
+            if restored { "version abîmée mise de côté, ancienne version remise en place" } else { "remise en place impossible" }
+        );
+    } else if newest && durable {
         let _ = job.pdir.remove_file(&job.backup);
     }
     if newest {

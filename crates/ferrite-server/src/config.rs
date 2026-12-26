@@ -39,6 +39,10 @@ pub struct Config {
     /// Les fichiers reçus d'au moins cette taille (Mio) sont découpés d'avance,
     /// pendant qu'ils sont encore en RAM.
     pub signature_precompute_mb: u64,
+    /// Relire depuis le disque chaque fichier reçu (à partir de 256 Kio) et
+    /// le comparer au condensé du client : protège des erreurs de mémoire
+    /// vive sur une machine sans ECC. Linux ; tâche de fond à basse priorité.
+    pub verify_writes: bool,
     #[serde(rename = "share")]
     pub shares: Vec<ShareConfig>,
 }
@@ -60,6 +64,7 @@ impl Default for Config {
             prepare_on_start: true,
             signature_cache_mb: 1024,
             signature_precompute_mb: 64,
+            verify_writes: true,
             shares: Vec::new(),
         }
     }

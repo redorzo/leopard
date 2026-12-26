@@ -435,10 +435,17 @@ async fn run(cmd: impl AsRef<OsStr>, args: &[&OsStr], input: Option<&OwnedFd>) -
     c.kill_on_drop(true);
     // Priorité basse : les miniatures ne doivent jamais ralentir les autres
     // services de la machine (sites, machines virtuelles…).
-    // SAFETY : `setpriority` est un simple appel système, sûr entre fork et exec.
+    // Mémoire plafonnée (Linux) : une image piégée ou démesurée fait échouer
+    // l'outil au lieu d'épuiser la machine.
+    #[cfg(target_os = "linux")]
+    let limit = crate::memguard::helper_limit() as libc::rlim_t;
+    // SAFETY : `setpriority` et `setrlimit` sont de simples appels système,
+    // sûrs entre fork et exec (aucune allocation, aucun verrou).
     unsafe {
-        c.pre_exec(|| {
+        c.pre_exec(move || {
             libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            #[cfg(target_os = "linux")]
+            libc::setrlimit(libc::RLIMIT_DATA, &libc::rlimit { rlim_cur: limit, rlim_max: limit });
             Ok(())
         });
     }

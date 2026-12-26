@@ -42,6 +42,8 @@ pub struct State {
     pub publisher: crate::tier::Publisher,
     /// Le SSD comme cache : découpages des gros fichiers (transfert différentiel).
     pub sigs: Arc<crate::sigcache::SigCache>,
+    /// Relecture depuis le disque des fichiers reçus (erreurs de mémoire vive).
+    pub verifier: crate::verify::Verifier,
     /// Opérations lourdes simultanées, tous clients confondus (`Busy` au-delà).
     pub heavy: Semaphore,
     handshakes: Semaphore,
@@ -127,6 +129,22 @@ pub fn load_or_create_cert(dir: &Path) -> Result<(CertificateDer<'static>, Priva
     Ok((CertificateDer::from(cert), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key))))
 }
 
+/// Secret local du point d'accès QUIC (voir `tls::server_endpoint`), créé au
+/// premier lancement, lisible du seul serveur.
+fn load_or_create_secret(dir: &Path) -> Result<[u8; 32]> {
+    let path = dir.join("endpoint.key");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(secret) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        crypto::check_private_perms(&path)?;
+        return Ok(secret);
+    }
+    let secret: [u8; 32] = crypto::random_bytes();
+    std::fs::create_dir_all(dir)?;
+    crypto::write_private(&path, &secret)?;
+    Ok(secret)
+}
+
 pub fn fingerprint(dir: &Path) -> Result<Fingerprint> {
     let (cert, _) = load_or_create_cert(dir)?;
     Ok(Fingerprint::of_cert(cert.as_ref()))
@@ -153,7 +171,7 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
 
     let users = UsersDb::open(&data_dir.join("users.toml"))?;
     let addr: SocketAddr = cfg.listen.parse()?;
-    let endpoint = tls::server_endpoint(addr, tls::server_config(cert, key)?)?;
+    let endpoint = tls::server_endpoint(addr, tls::server_config(cert, key)?, &load_or_create_secret(data_dir)?)?;
     let local_addr = endpoint.local_addr()?;
     let thumbs = crate::media::Thumbs::new(data_dir.join("thumbs"), cfg.thumb_cache_mb.saturating_mul(1024 * 1024));
     // Aucune génération en cours au démarrage : le dossier de travail est vidé
@@ -161,6 +179,13 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
     let _ = std::fs::remove_dir_all(thumbs.work_dir());
     // Publications interrompues (coupure de courant) : terminées avant la
     // moindre connexion, et avant le ménage des fichiers partiels.
+    // Tampons calés sur la RAM réellement disponible, puis surveillance.
+    if let Some((total, avail)) = crate::memguard::snapshot() {
+        let buffer = crate::memguard::write_buffer(total);
+        ferrite_net::pipe::limit_buffer(buffer);
+        info!("mémoire : {} Mio ({} libres), tampon d'écriture {} Mio", total >> 20, avail >> 20, buffer >> 20);
+    }
+    crate::memguard::spawn_monitor();
     let publisher = crate::tier::Publisher::open(data_dir.join("pending")).context("journal des publications")?;
     let restored = publisher.recover(&shares);
     if restored > 0 {
@@ -172,7 +197,10 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
         cfg.signature_cache_mb.saturating_mul(mib),
         cfg.signature_precompute_mb.saturating_mul(mib),
     ));
+    publisher.verify.store(cfg.verify_writes, std::sync::atomic::Ordering::Relaxed);
+    let verifier = crate::verify::Verifier::new(cfg.verify_writes);
     let state = Arc::new(State {
+        verifier,
         publisher,
         sigs,
         guard: Guard::new(cfg.max_auth_failures, cfg.ban_seconds, cfg.max_connections_per_ip),

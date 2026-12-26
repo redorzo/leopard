@@ -15,12 +15,15 @@ pub mod heif;
 pub mod imgmeta;
 pub mod maintenance;
 pub mod media;
+pub mod memguard;
 pub mod mp4;
 pub mod server;
+pub mod service;
 pub mod sigcache;
 pub mod thumb;
 pub mod tier;
 pub mod users;
+pub mod verify;
 pub mod wire;
 
 pub use config::{Config, ShareConfig};

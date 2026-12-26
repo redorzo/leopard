@@ -13,6 +13,7 @@ serde.workspace = true
 postcard.workspace = true
 tokio.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustls.workspace = true
 ring.workspace = true
 blake3.workspace = true

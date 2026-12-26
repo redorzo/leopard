@@ -1477,6 +1477,7 @@ dependencies = [
  "ferrite-core",
  "postcard",
  "quinn",
+ "quinn-proto",
  "quinn-udp",
  "ring",
  "rustls",

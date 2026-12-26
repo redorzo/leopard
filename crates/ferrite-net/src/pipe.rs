@@ -163,6 +163,16 @@ const BUFFER_KIB: usize = 512 * 1024;
 const WRITER_QUEUE: usize = 256;
 static BUFFERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUFFER_KIB);
 
+/// Abaisse le plafond du tampon d'écriture (machine avec peu de RAM). À
+/// appeler au démarrage, avant tout transfert ; seul le premier appel compte.
+pub fn limit_buffer(bytes: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let want = (bytes / 1024).clamp(8 * 1024, BUFFER_KIB as u64) as usize;
+    ONCE.call_once(|| {
+        BUFFERED.forget_permits(BUFFER_KIB - want);
+    });
+}
+
 /// L'écrivain disque s'est arrêté (erreur disque, données invalides) : son
 /// résultat dit pourquoi.
 #[derive(Debug)]

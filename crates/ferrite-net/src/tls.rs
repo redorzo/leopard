@@ -26,14 +26,22 @@ const CONN_RECEIVE_WINDOW: u32 = 128 * 1024 * 1024;
 
 /// Réglages de transport pensés pour le débit sur LAN comme sur Internet.
 ///
-/// Fenêtres : 32 Mo par flux suffisent pour ~500 Mo/s avec 60 ms de RTT, et la
-/// mémoire tamponnée reste bornée (128 Mo en réception, 64 Mo en émission par
+/// Fenêtres : 4 Mo par flux, soit ~240 Mo/s par fichier à 17 ms de RTT et
+/// ~70 Mo/s à 60 ms (8 gros fichiers circulent en parallèle, 128 petits), et
+/// une mémoire tamponnée bornée (128 Mo en réception, 64 Mo en émission par
 /// connexion) : important sur iPhone, où une app trop gourmande est tuée.
+///
+/// Pas plus : quinn coupe la connexion (« too many gaps in stream buffer »)
+/// quand un flux accumule plus de 1 024 trous, des paquets perdus pas encore
+/// renvoyés. Plus la fenêtre est grande, plus un flux a de paquets en vol, donc
+/// de trous lors d'une rafale de pertes (démarrage de BBR, Wi-Fi, VPN). Mesuré
+/// entre un Mac et un NAS via Tailscale : 32 Mo et 16 Mo coupaient la
+/// connexion plusieurs fois par copie de 2 Go, 4 Mo jamais, au même débit.
 pub fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS));
     t.max_concurrent_uni_streams(VarInt::from_u32(0));
-    t.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    t.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
     t.receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW));
     t.send_window(64 * 1024 * 1024);
     // Découverte du MTU jusqu'aux « jumbo frames » (9000 octets, moins les
@@ -44,8 +52,14 @@ pub fn transport_config() -> TransportConfig {
     let mut mtu = quinn::MtuDiscoveryConfig::default();
     mtu.upper_bound(8952);
     t.mtu_discovery_config(Some(mtu));
-    t.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
-    t.keep_alive_interval(Some(Duration::from_secs(15)));
+    // Un pair muet depuis 30 s est considéré comme perdu (serveur planté,
+    // câble débranché) : le client se reconnecte et reprend les copies au lieu
+    // d'attendre une minute. Les « keep-alive » toutes les 5 s gardent la
+    // connexion (et les box/NAT) ouverte quand rien ne transite ; ils servent
+    // aussi à apprendre vite qu'un serveur a redémarré (il répond par un
+    // « stateless reset », voir `server_endpoint`).
+    t.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
+    t.keep_alive_interval(Some(Duration::from_secs(5)));
     // BBR : ne s'effondre pas au premier paquet perdu (Wi-Fi, 4G, longue distance).
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
@@ -187,9 +201,38 @@ fn endpoint_config() -> EndpointConfig {
     c
 }
 
-pub fn server_endpoint(addr: SocketAddr, cfg: quinn::ServerConfig) -> Result<Endpoint> {
+/// Clé HMAC des « stateless reset » QUIC.
+struct ResetKey(ring::hmac::Key);
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        out.copy_from_slice(ring::hmac::sign(&self.0, data).as_ref());
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        ring::hmac::verify(&self.0, data, signature).map_err(|_| quinn::crypto::CryptoError)
+    }
+}
+
+/// Point d'accès du serveur. `secret` (32 octets aléatoires gardés dans le
+/// dossier du serveur) rend stables d'un démarrage à l'autre les identifiants
+/// de connexion et les jetons de « stateless reset » : un serveur qui vient de
+/// redémarrer (plantage, mise à jour) reconnaît les paquets d'une connexion
+/// d'avant et répond aussitôt « connexion inconnue ». Les clients se
+/// reconnectent alors immédiatement, au lieu d'attendre 30 s de silence.
+pub fn server_endpoint(addr: SocketAddr, cfg: quinn::ServerConfig, secret: &[u8; 32]) -> Result<Endpoint> {
     let sock = bind_udp(addr).with_context(|| format!("impossible d'écouter sur {addr}"))?;
-    Ok(Endpoint::new(endpoint_config(), Some(cfg), sock, runtime()?)?)
+    let reset = blake3::derive_key("ferrite 2026 quic stateless reset", secret);
+    let cid = blake3::derive_key("ferrite 2026 quic connection id", secret);
+    let cid_key = u64::from_le_bytes(cid[..8].try_into().expect("8 octets"));
+    let mut ec = EndpointConfig::new(std::sync::Arc::new(ResetKey(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &reset))));
+    let _ = ec.max_udp_payload_size(8952);
+    ec.cid_generator(move || Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key)));
+    Ok(Endpoint::new(ec, Some(cfg), sock, runtime()?)?)
 }
 
 pub fn client_endpoint(remote: SocketAddr) -> Result<Endpoint> {

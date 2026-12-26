@@ -166,7 +166,7 @@ impl SigCache {
     /// qu'il est encore en RAM. `whole` : son BLAKE3, vérifié à la réception.
     pub fn precompute(self: &Arc<Self>, file: std::fs::File, whole: [u8; 32]) {
         let Ok(md) = file.metadata() else { return };
-        if self.budget == 0 || md.len() < self.precompute_min || !delta::eligible(md.len()) {
+        if self.budget == 0 || md.len() < self.precompute_min || !delta::eligible(md.len()) || crate::memguard::under_pressure() {
             return;
         }
         let this = self.clone();

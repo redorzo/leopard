@@ -310,6 +310,12 @@ fn print_stats(c: &Client) {
     if saved > 0 {
         println!("Transfert différentiel : {} déjà présents de l'autre côté, non renvoyés.", format_size(saved));
     }
+    if c.reconnects() > 0 {
+        println!("Serveur injoignable en cours de route : {} reconnexion(s) automatique(s), copie reprise.", c.reconnects());
+    }
+    if c.restarted_files() > 0 {
+        println!("{} fichier(s) repris depuis zéro (partiel inutilisable).", c.restarted_files());
+    }
     if std::env::var_os("FERRITE_STATS").is_some() {
         eprintln!("{:#?}", c.stats());
     }

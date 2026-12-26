@@ -12,8 +12,8 @@ use quinn::{Connection, Endpoint};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
@@ -30,9 +30,31 @@ pub enum ConnectError {
     Other(#[from] anyhow::Error),
 }
 
+/// Attente maximale d'une reconnexion pendant une action interactive
+/// (navigation, renommage…). Une copie attend bien plus longtemps : voir
+/// [`RECONNECT_WINDOW`].
+const INTERACTIVE_RECONNECT: Duration = Duration::from_secs(15);
+
+/// Attente maximale du retour d'un serveur pendant une copie : le temps qu'un
+/// NAS redémarre (BIOS, disques, services), avec de la marge.
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(15 * 60);
+
 pub struct Client {
-    endpoint: Endpoint,
-    conn: Connection,
+    /// Point d'accès et connexion QUIC courants : remplacés ensemble quand le
+    /// serveur redémarre ou que le réseau coupe (voir [`Client::reconnect_after`]).
+    endpoint: RwLock<Endpoint>,
+    conn: RwLock<Connection>,
+    /// De quoi se ré-authentifier seul : la clé d'appareil (jamais envoyée,
+    /// seule une signature part) et le nom d'appareil.
+    identity: Identity,
+    device: String,
+    /// Une seule reconnexion à la fois ; les autres tâches attendent son issue.
+    redial: tokio::sync::Mutex<()>,
+    /// Fermé volontairement : plus aucune reconnexion.
+    shut: AtomicBool,
+    reconnects: AtomicU64,
+    /// Fichiers repris depuis zéro (partiel faux ou périmé).
+    restarted: AtomicU64,
     pub user: String,
     pub shares: Vec<ShareInfo>,
     pub fingerprint: Fingerprint,
@@ -88,7 +110,23 @@ impl Client {
             Err(_) => return Err(anyhow!("délai d'authentification dépassé").into()),
             Ok(r) => r?,
         };
-        Ok(Client { endpoint, conn, user, shares, fingerprint, addr, host, delta_off: AtomicBool::new(false), delta_saved: AtomicU64::new(0) })
+        Ok(Client {
+            endpoint: RwLock::new(endpoint),
+            conn: RwLock::new(conn),
+            identity: identity.clone(),
+            device: device.to_string(),
+            redial: tokio::sync::Mutex::new(()),
+            shut: AtomicBool::new(false),
+            reconnects: AtomicU64::new(0),
+            restarted: AtomicU64::new(0),
+            user,
+            shares,
+            fingerprint,
+            addr,
+            host,
+            delta_off: AtomicBool::new(false),
+            delta_saved: AtomicU64::new(0),
+        })
     }
 
     /// Récupère l'empreinte d'un serveur sans s'authentifier (première connexion).
@@ -105,26 +143,150 @@ impl Client {
         fp.ok_or_else(|| anyhow!("aucune réponse de {host} (pare-feu ? port UDP fermé ?)"))
     }
 
+    fn conn(&self) -> Connection {
+        self.conn.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.conn.close_reason().is_some()
+        self.conn().close_reason().is_some()
+    }
+
+    /// Identifiant de la connexion courante, à relever avant une opération :
+    /// voir [`Client::connection_lost`].
+    pub fn conn_id(&self) -> usize {
+        self.conn().stable_id()
+    }
+
+    /// La connexion `id` est-elle perdue (fermée, ou déjà remplacée par une
+    /// reconnexion) ? Une opération qui a échoué dans ce cas peut être rejouée.
+    pub fn connection_lost(&self, id: usize) -> bool {
+        let c = self.conn();
+        c.stable_id() != id || c.close_reason().is_some()
+    }
+
+    /// Nombre de reconnexions automatiques depuis la connexion initiale.
+    pub fn reconnects(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
+    }
+
+    /// Nombre de fichiers repartis de zéro faute de partiel réutilisable.
+    pub fn restarted_files(&self) -> u64 {
+        self.restarted.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_restart(&self) {
+        self.restarted.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn rtt(&self) -> Duration {
-        self.conn.rtt()
+        self.conn().rtt()
     }
 
     /// Statistiques QUIC de la connexion (paquets, octets, pertes, ACK…).
     pub fn stats(&self) -> quinn::ConnectionStats {
-        self.conn.stats()
+        self.conn().stats()
     }
 
     pub fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
-        self.endpoint.close(0u32.into(), b"bye");
+        self.shut.store(true, Ordering::Relaxed);
+        self.conn().close(0u32.into(), b"bye");
+        self.endpoint.read().unwrap_or_else(|e| e.into_inner()).close(0u32.into(), b"bye");
+    }
+
+    /// Après la perte de la connexion `lost` (serveur redémarré, réseau coupé,
+    /// Mac sorti de veille…), en rouvre une, en réessayant avec un délai
+    /// croissant (0,5 s → 10 s) pendant au plus `window`.
+    ///
+    /// La nouvelle connexion exige la MÊME empreinte de serveur et se
+    /// ré-authentifie avec la clé d'appareil : une reconnexion ne peut ni
+    /// tomber sur un imposteur ni contourner les droits. Renvoie `true` si une
+    /// connexion ouverte est disponible (rouverte ici ou par une autre tâche).
+    pub async fn reconnect_after(&self, lost: usize, window: Duration, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+        let deadline = Instant::now() + window;
+        let Ok(_guard) = tokio::time::timeout(window, self.redial.lock()).await else {
+            return !self.connection_lost(lost) || !self.is_closed();
+        };
+        // Une autre tâche a peut-être déjà rouvert la connexion pendant l'attente.
+        if !self.is_closed() {
+            return true;
+        }
+        let mut delay = Duration::from_millis(500);
+        loop {
+            if cancelled() || self.shut.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self.dial().await {
+                Ok((endpoint, conn)) => {
+                    *self.conn.write().unwrap_or_else(|e| e.into_inner()) = conn;
+                    let old = std::mem::replace(&mut *self.endpoint.write().unwrap_or_else(|e| e.into_inner()), endpoint);
+                    old.close(0u32.into(), b"bye");
+                    self.reconnects.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                // Ni l'attente ni l'insistance n'y changeront rien.
+                Err(ConnectError::FingerprintMismatch { .. } | ConnectError::Denied(_)) => return false,
+                Err(_) => {}
+            }
+            let wake = Instant::now() + delay;
+            if wake >= deadline {
+                return false;
+            }
+            while Instant::now() < wake {
+                if cancelled() {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    }
+
+    /// Ouvre une nouvelle connexion authentifiée vers le même serveur (adresse
+    /// résolue à nouveau : une IP publique dynamique a pu changer).
+    async fn dial(&self) -> Result<(Endpoint, Connection), ConnectError> {
+        let addr = resolve(&self.host).await?;
+        let endpoint = tls::client_endpoint(addr)?;
+        let seen = Arc::new(Mutex::new(None));
+        let cfg = tls::client_config(Some(self.fingerprint), seen.clone())?;
+        let connecting = endpoint.connect_with(cfg, addr, "ferrite").map_err(anyhow::Error::from)?;
+        let conn = match tokio::time::timeout(Duration::from_secs(10), connecting).await {
+            Err(_) => return Err(anyhow!("délai dépassé en joignant {}", self.host).into()),
+            Ok(Err(e)) => {
+                let got = *seen.lock().unwrap();
+                return Err(match got {
+                    Some(got) if got != self.fingerprint => ConnectError::FingerprintMismatch { expected: self.fingerprint, got },
+                    _ => anyhow!("connexion à {} impossible : {e}", self.host).into(),
+                });
+            }
+            Ok(Ok(c)) => c,
+        };
+        match tokio::time::timeout(Duration::from_secs(15), authenticate(&conn, &self.identity, None, &self.device)).await {
+            Err(_) => Err(anyhow!("délai d'authentification dépassé").into()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(_)) => Ok((endpoint, conn)),
+        }
+    }
+
+    /// Ouvre un flux de requête. Si la connexion est déjà perdue, la requête
+    /// n'est pas encore partie : on peut sans risque se reconnecter et la
+    /// passer sur la nouvelle connexion, même pour un renommage ou une
+    /// suppression.
+    async fn open(&self) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        let c = self.conn();
+        match c.open_bi().await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                if self.reconnect_after(c.stable_id(), INTERACTIVE_RECONNECT, &|| false).await {
+                    Ok(self.conn().open_bi().await?)
+                } else {
+                    Err(anyhow::Error::from(e).context("serveur injoignable"))
+                }
+            }
+        }
     }
 
     async fn call(&self, req: &Msg) -> Result<Msg> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         proto::write_msg(&mut send, req).await?;
         send.finish()?;
         proto::check(proto::read_msg(&mut recv).await?)
@@ -138,7 +300,7 @@ impl Client {
     }
 
     async fn collect_entries(&self, req: &Msg) -> Result<Vec<Entry>> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         proto::write_msg(&mut send, req).await?;
         send.finish()?;
         let mut out = Vec::new();
@@ -192,7 +354,7 @@ impl Client {
 
     /// Toutes les photos et vidéos sous `path` (récursif), avec métadonnées.
     pub async fn media(&self, share: &str, path: &str) -> Result<Vec<MediaItem>> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         proto::write_msg(&mut send, &Msg::Media { share: share.into(), path: path.into() }).await?;
         send.finish()?;
         let mut out = Vec::new();
@@ -214,7 +376,7 @@ impl Client {
 
     /// Miniature JPEG/PNG générée par le serveur. Renvoie `(type MIME, octets)`.
     pub async fn thumbnail(&self, share: &str, path: &str, max: u32) -> Result<(String, Vec<u8>)> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         proto::write_msg(&mut send, &Msg::Thumb { share: share.into(), path: path.into(), max }).await?;
         send.finish()?;
         let (mime, len) = match proto::check(proto::read_msg(&mut recv).await?)? {
@@ -277,11 +439,13 @@ impl Client {
         progress: &Arc<Progress>,
         basis: Option<(&Path, u64)>,
     ) -> Result<()> {
+        // Tout ce que cette tentative ajoute à la progression (partiel repris
+        // compris) : retiré si elle échoue. La tentative suivante (reprise
+        // après une coupure, envoi complet après un différentiel raté) recompte
+        // elle-même le partiel : rien n'est compté deux fois.
         let tally = Arc::new(AtomicU64::new(0));
-        let delta = basis.is_some();
         let res = self.download_inner(share, remote, dest, compress, resume, progress, basis, &tally).await;
-        if res.is_err() && delta {
-            // Les octets reconstruits ne comptent plus : l'envoi complet les recomptera.
+        if res.is_err() {
             progress.sub_bytes(tally.load(Ordering::Relaxed));
         }
         res
@@ -317,7 +481,7 @@ impl Client {
         };
         let resume = resume && delta.is_none();
         let want_offset = if resume { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) } else { 0 };
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         match &delta {
             Some((_, avg, chunks)) => {
                 let msg = Msg::ReadDelta { share: share.into(), path: remote.into(), compress, avg: *avg, count: chunks.len() as u32 };
@@ -348,7 +512,7 @@ impl Client {
             file.set_len(offset)?;
         }
         progress.add_bytes(offset);
-        let is_delta = delta.is_some();
+        tally.fetch_add(offset, Ordering::Relaxed);
         let basis = delta.map(|(file, _, chunks)| Basis { file, chunks: chunks.iter().map(|c| (c.offset, c.len)).collect() });
         let (tx, writer) = pipe::spawn_writer_counted(file, offset, Some(size - offset), Some(progress.clone()), basis, Some(tally.clone()));
 
@@ -392,11 +556,8 @@ impl Client {
         let w = written.with_context(|| format!("écriture de {}", dest.display()))?;
         if w.hash != hash || w.bytes != bytes || offset + bytes != size {
             // Contenu faux : inutile de le garder pour une reprise. Les octets
-            // comptés sont retirés : l'appelant peut relancer depuis zéro.
+            // comptés sont retirés par l'appelant : il peut relancer depuis zéro.
             guard.armed = true;
-            if !is_delta {
-                progress.sub_bytes(offset + w.bytes);
-            }
             return Err(RemoteError { code: ErrorCode::Integrity, message: "somme de contrôle BLAKE3 invalide".into() }.into());
         }
         if exec {
@@ -416,7 +577,7 @@ impl Client {
     /// Empreintes des morceaux d'un fichier du serveur (version de base d'un
     /// envoi différentiel) et la taille moyenne de morceau choisie.
     async fn signature(&self, share: &str, path: &str) -> Result<(u32, Vec<Chunk>)> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         proto::write_msg(&mut send, &Msg::Signature { share: share.into(), path: path.into() }).await?;
         send.finish()?;
         let (avg, count) = match proto::check(proto::read_msg(&mut recv).await?)? {
@@ -461,7 +622,7 @@ impl Client {
             None => None,
         };
         let resume = resume && delta.is_none();
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let (mut send, mut recv) = self.open().await?;
         match &delta {
             Some((b, (_, chunks))) => {
                 let msg = Msg::WriteDelta { share: share.into(), path: remote.into(), size, mtime, mode, exec, basis: (*b).into(), count: chunks.len() as u32 };

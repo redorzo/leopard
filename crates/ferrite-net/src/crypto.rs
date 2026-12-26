@@ -76,6 +76,13 @@ pub struct Identity {
     keypair: Ed25519KeyPair,
 }
 
+impl Clone for Identity {
+    fn clone(&self) -> Self {
+        // Clé déjà validée à la création : la relire ne peut pas échouer.
+        Self::from_pkcs8(&self.pkcs8).expect("clé d'appareil valide")
+    }
+}
+
 impl Identity {
     pub fn generate() -> Result<Self> {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| anyhow!("génération de clé impossible"))?;
