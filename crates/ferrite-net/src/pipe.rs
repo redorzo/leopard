@@ -12,7 +12,9 @@
 use crate::proto::{CHUNK_SIZE, kind};
 use ferrite_core::Progress;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -37,9 +39,49 @@ fn hash_prefix(file: &mut std::fs::File, len: u64, hasher: &mut blake3::Hasher) 
     Ok(())
 }
 
+/// Compression adaptative des blocs envoyés : coupée dès que deux blocs se
+/// compressent mal, retentée régulièrement (un fichier peut changer de nature
+/// en cours de route).
+pub(crate) struct Squeeze {
+    enabled: bool,
+    on: bool,
+    bad: u32,
+    since_probe: u32,
+    cctx: zstd::bulk::Compressor<'static>,
+}
+
+impl Squeeze {
+    pub(crate) fn new(enabled: bool) -> io::Result<Squeeze> {
+        Ok(Squeeze { enabled, on: enabled, bad: 0, since_probe: 0, cctx: zstd::bulk::Compressor::new(1)? })
+    }
+
+    /// Bloc brut → bloc à envoyer (compressé s'il y gagne au moins 10 %).
+    pub(crate) fn item(&mut self, buf: Vec<u8>) -> ReadItem {
+        let n = buf.len();
+        if self.on {
+            if let Ok(c) = self.cctx.compress(&buf)
+                && c.len() < n * 9 / 10
+            {
+                self.bad = 0;
+                return ReadItem::Chunk { kind: kind::ZSTD, data: c, raw_len: n };
+            }
+            self.bad += 1;
+            if self.bad >= 2 {
+                self.on = false;
+                self.since_probe = 0;
+            }
+        } else if self.enabled {
+            self.since_probe += 1;
+            if self.since_probe >= 32 {
+                self.on = true;
+                self.bad = 1;
+            }
+        }
+        ReadItem::Chunk { kind: kind::RAW, data: buf, raw_len: n }
+    }
+}
+
 /// Lit `file` à partir de `offset` (au plus `limit` octets) par blocs de [`CHUNK_SIZE`].
-/// Compression adaptative : coupée dès que deux blocs se compressent mal,
-/// retentée régulièrement (un fichier peut changer de nature en cours de route).
 pub fn spawn_reader(
     mut file: std::fs::File,
     offset: u64,
@@ -54,10 +96,7 @@ pub fn spawn_reader(
                 hash_prefix(&mut file, offset, &mut hasher)?;
             }
             let mut total = 0u64;
-            let mut compress_on = compress;
-            let mut bad = 0u32;
-            let mut since_probe = 0u32;
-            let mut cctx = zstd::bulk::Compressor::new(1)?;
+            let mut squeeze = Squeeze::new(compress)?;
             loop {
                 let want = match limit {
                     Some(l) => (l - total).min(CHUNK_SIZE as u64) as usize,
@@ -77,32 +116,7 @@ pub fn spawn_reader(
                 buf.truncate(n);
                 hasher.update(&buf);
                 total += n as u64;
-                let item = if compress_on {
-                    match cctx.compress(&buf) {
-                        Ok(c) if c.len() < n * 9 / 10 => {
-                            bad = 0;
-                            ReadItem::Chunk { kind: kind::ZSTD, data: c, raw_len: n }
-                        }
-                        _ => {
-                            bad += 1;
-                            if bad >= 2 {
-                                compress_on = false;
-                                since_probe = 0;
-                            }
-                            ReadItem::Chunk { kind: kind::RAW, data: buf, raw_len: n }
-                        }
-                    }
-                } else {
-                    if compress {
-                        since_probe += 1;
-                        if since_probe >= 32 {
-                            compress_on = true;
-                            bad = 1;
-                        }
-                    }
-                    ReadItem::Chunk { kind: kind::RAW, data: buf, raw_len: n }
-                };
-                if tx.blocking_send(Ok(item)).is_err() {
+                if tx.blocking_send(Ok(squeeze.item(buf))).is_err() {
                     return Ok(()); // destinataire parti (annulation)
                 }
             }
@@ -121,7 +135,59 @@ pub struct WriterResult {
     pub hash: [u8; 32],
     /// Octets écrits par ce transfert.
     pub bytes: u64,
+    /// Dont recopiés depuis la version de base (transfert différentiel).
+    pub copied: u64,
     pub file: std::fs::File,
+}
+
+/// Lecture groupée des morceaux consécutifs de la base, au plus.
+const COPY_RUN: u64 = 8 << 20;
+
+/// Version de base d'un transfert différentiel, côté destinataire : les blocs
+/// `kind::COPY` désignent ses morceaux (position, longueur) par leur numéro.
+pub struct Basis {
+    pub file: std::fs::File,
+    pub chunks: Vec<(u64, u32)>,
+}
+
+/// Octets écrits, comptés au fil de l'eau (pour les retirer de la
+/// progression si le transfert est finalement abandonné).
+pub type Tally = Arc<AtomicU64>;
+
+/// Données reçues en attente d'écriture, tous fichiers confondus, en Kio :
+/// la RAM sert de tampon entre le réseau et le disque. Quand le disque est
+/// occupé (relecture d'une version de base, autre activité), le réseau
+/// continue jusqu'à ce plafond au lieu de s'arrêter.
+const BUFFER_KIB: usize = 512 * 1024;
+/// Blocs en attente par fichier, au plus (≤ 256 Mio : un bloc fait au plus 1 Mio).
+const WRITER_QUEUE: usize = 256;
+static BUFFERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUFFER_KIB);
+
+/// L'écrivain disque s'est arrêté (erreur disque, données invalides) : son
+/// résultat dit pourquoi.
+#[derive(Debug)]
+pub struct WriterStopped;
+
+impl std::fmt::Display for WriterStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("écriture interrompue")
+    }
+}
+
+impl std::error::Error for WriterStopped {}
+
+/// Entrée de l'écrivain disque : chaque bloc réserve sa place dans le tampon
+/// commun jusqu'à ce qu'il soit écrit.
+pub struct WriterTx {
+    tx: mpsc::Sender<(u8, Vec<u8>, tokio::sync::SemaphorePermit<'static>)>,
+}
+
+impl WriterTx {
+    pub async fn send(&self, (k, data): (u8, Vec<u8>)) -> Result<(), WriterStopped> {
+        let kib = (data.len() / 1024 + 1).min(BUFFER_KIB) as u32;
+        let permit = BUFFERED.acquire_many(kib).await.map_err(|_| WriterStopped)?;
+        self.tx.send((k, data, permit)).await.map_err(|_| WriterStopped)
+    }
 }
 
 /// Écrit les blocs reçus dans `file` à partir de `offset` (le préfixe existant
@@ -133,8 +199,22 @@ pub fn spawn_writer(
     offset: u64,
     max_bytes: Option<u64>,
     progress: Option<Arc<Progress>>,
-) -> (mpsc::Sender<(u8, Vec<u8>)>, JoinHandle<io::Result<WriterResult>>) {
-    let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(8);
+    basis: Option<Basis>,
+) -> (WriterTx, JoinHandle<io::Result<WriterResult>>) {
+    spawn_writer_counted(file, offset, max_bytes, progress, basis, None)
+}
+
+/// [`spawn_writer`], en comptant aussi les octets écrits dans `tally`.
+#[allow(clippy::type_complexity)]
+pub fn spawn_writer_counted(
+    file: std::fs::File,
+    offset: u64,
+    max_bytes: Option<u64>,
+    progress: Option<Arc<Progress>>,
+    basis: Option<Basis>,
+    tally: Option<Tally>,
+) -> (WriterTx, JoinHandle<io::Result<WriterResult>>) {
+    let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>, tokio::sync::SemaphorePermit<'static>)>(WRITER_QUEUE);
     let join = tokio::task::spawn_blocking(move || {
         let mut file = file;
         let mut hasher = blake3::Hasher::new();
@@ -145,26 +225,71 @@ pub fn spawn_writer(
         }
         let mut total = 0u64;
         let mut dctx = zstd::bulk::Decompressor::new()?;
-        while let Some((k, data)) = rx.blocking_recv() {
-            let raw = match k {
-                kind::RAW => data,
-                kind::ZSTD => dctx.decompress(&data, CHUNK_SIZE)?,
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "type de bloc inconnu")),
-            };
-            total += raw.len() as u64;
-            if max_bytes.is_some_and(|m| total > m) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "plus de données qu'annoncé"));
+        let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+        let mut put = |raw: &[u8], total: &mut u64| -> io::Result<()> {
+            *total += raw.len() as u64;
+            if max_bytes.is_some_and(|m| *total > m) {
+                return Err(invalid("plus de données qu'annoncé"));
             }
-            hasher.update(&raw);
-            ferrite_core::sparse::write(&mut file, &raw)?;
+            hasher.update(raw);
+            // Écrit dans la RAM (cache du système) : le disque rattrape en
+            // tâche de fond, sans jamais ralentir la réception.
+            ferrite_core::sparse::write(&mut file, raw)?;
             if let Some(p) = &progress {
                 p.add_bytes(raw.len() as u64);
             }
+            if let Some(t) = &tally {
+                t.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let mut copy_buf = Vec::new();
+        let mut copied = 0u64;
+        // `_room` : la place réservée dans le tampon est rendue une fois le bloc écrit.
+        while let Some((k, data, _room)) = rx.blocking_recv() {
+            match k {
+                kind::RAW => put(&data, &mut total)?,
+                kind::ZSTD => put(&dctx.decompress(&data, CHUNK_SIZE)?, &mut total)?,
+                // Morceaux de la version de base, désignés par leur numéro.
+                kind::COPY => {
+                    let b = basis.as_ref().ok_or_else(|| invalid("copie sans version de base"))?;
+                    let (idx, rest) = data.as_chunks::<4>();
+                    if !rest.is_empty() {
+                        return Err(invalid("liste de copies invalide"));
+                    }
+                    // Morceaux qui se suivent dans la base : lus d'un bloc (jusqu'à
+                    // 8 Mio), bien moins d'appels système et de déplacements de tête.
+                    let mut run: Option<(u64, u64)> = None;
+                    let mut flush = |run: (u64, u64), total: &mut u64| -> io::Result<()> {
+                        copy_buf.resize(run.1 as usize, 0);
+                        b.file.read_exact_at(&mut copy_buf, run.0)?;
+                        put(&copy_buf, total)?;
+                        copied += run.1;
+                        Ok(())
+                    };
+                    for i in idx {
+                        let &(at, len) = b.chunks.get(u32::from_le_bytes(*i) as usize).ok_or_else(|| invalid("morceau inconnu"))?;
+                        run = match run {
+                            Some((start, n)) if start + n == at && n + u64::from(len) <= COPY_RUN => Some((start, n + u64::from(len))),
+                            Some(r) => {
+                                flush(r, &mut total)?;
+                                Some((at, u64::from(len)))
+                            }
+                            None => Some((at, u64::from(len))),
+                        };
+                    }
+                    if let Some(r) = run {
+                        flush(r, &mut total)?;
+                    }
+                }
+                _ => return Err(invalid("type de bloc inconnu")),
+            }
         }
+        drop(put);
         ferrite_core::sparse::finish(&mut file)?;
-        Ok(WriterResult { hash: *hasher.finalize().as_bytes(), bytes: total, file })
+        Ok(WriterResult { hash: *hasher.finalize().as_bytes(), bytes: total, copied, file })
     });
-    (tx, join)
+    (WriterTx { tx }, join)
 }
 
 /// Le fichier a-t-il un droit d'exécution ?

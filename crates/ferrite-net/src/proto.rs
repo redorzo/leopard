@@ -31,6 +31,9 @@ pub mod kind {
     pub const MSG: u8 = 0;
     pub const RAW: u8 = 1;
     pub const ZSTD: u8 = 2;
+    /// Transfert différentiel : numéros (u32 LE) de morceaux de la version de
+    /// base du destinataire, à recopier tels quels.
+    pub const COPY: u8 = 3;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +105,21 @@ pub enum Msg {
     Thumb { share: String, path: String, max: u32 },
     /// Suivi d'une trame de données brute contenant l'image.
     ThumbData { mime: String, len: u64 },
+
+    // --- Transfert différentiel (voir `delta`) ---
+    /// Découpage par le contenu d'un fichier du serveur (sa version de base
+    /// pour un envoi différentiel).
+    Signature { share: String, path: String },
+    /// Suivi de deux trames brutes : `count` longueurs (u32 LE), puis `count` empreintes (16 octets).
+    SignatureResult { avg: u32, count: u32 },
+    /// Lecture différentielle : suivie d'une trame brute de `count` empreintes
+    /// (16 octets) des morceaux que le client possède déjà, découpés avec `avg`.
+    /// Réponse : comme `Read`, avec des blocs `kind::COPY`.
+    ReadDelta { share: String, path: String, compress: bool, avg: u32, count: u32 },
+    /// Écriture différentielle à partir de `basis` (fichier du même partage) :
+    /// suivie d'une trame brute de `count` longueurs (u32 LE) de ses morceaux,
+    /// tels que les a renvoyés `Signature`. Ensuite : comme `Write`.
+    WriteDelta { share: String, path: String, size: u64, mtime: Option<i64>, mode: WriteMode, exec: bool, basis: String, count: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

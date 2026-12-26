@@ -38,6 +38,10 @@ pub struct State {
     pub guard: Guard,
     pub media: Arc<crate::media::MediaCache>,
     pub thumbs: crate::media::Thumbs,
+    /// La RAM comme tampon : publication des fichiers remplacés sans attendre le disque.
+    pub publisher: crate::tier::Publisher,
+    /// Le SSD comme cache : découpages des gros fichiers (transfert différentiel).
+    pub sigs: Arc<crate::sigcache::SigCache>,
     /// Opérations lourdes simultanées, tous clients confondus (`Busy` au-delà).
     pub heavy: Semaphore,
     handshakes: Semaphore,
@@ -155,7 +159,22 @@ pub async fn start(cfg: Config, data_dir: &Path) -> Result<Running> {
     // Aucune génération en cours au démarrage : le dossier de travail est vidé
     // avant d'accepter la moindre connexion.
     let _ = std::fs::remove_dir_all(thumbs.work_dir());
+    // Publications interrompues (coupure de courant) : terminées avant la
+    // moindre connexion, et avant le ménage des fichiers partiels.
+    let publisher = crate::tier::Publisher::open(data_dir.join("pending")).context("journal des publications")?;
+    let restored = publisher.recover(&shares);
+    if restored > 0 {
+        warn!("{restored} fichier(s) remis à leur version précédente après une interruption");
+    }
+    let mib = 1024 * 1024;
+    let sigs = Arc::new(crate::sigcache::SigCache::new(
+        data_dir.join("signatures"),
+        cfg.signature_cache_mb.saturating_mul(mib),
+        cfg.signature_precompute_mb.saturating_mul(mib),
+    ));
     let state = Arc::new(State {
+        publisher,
+        sigs,
         guard: Guard::new(cfg.max_auth_failures, cfg.ban_seconds, cfg.max_connections_per_ip),
         heavy: Semaphore::new(handlers::MAX_HEAVY_OPS),
         handshakes: Semaphore::new(MAX_HANDSHAKES),

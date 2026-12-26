@@ -5,6 +5,8 @@
 //! `cap-std` par partage, bannissement automatique, révocation instantanée,
 //! journal d'audit, et un code 100 % Rust côté protocole.
 
+pub mod avi;
+pub mod codecs;
 pub mod config;
 pub mod fsutil;
 pub mod guard;
@@ -13,7 +15,11 @@ pub mod heif;
 pub mod imgmeta;
 pub mod maintenance;
 pub mod media;
+pub mod mp4;
 pub mod server;
+pub mod sigcache;
+pub mod thumb;
+pub mod tier;
 pub mod users;
 pub mod wire;
 

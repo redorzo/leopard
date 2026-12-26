@@ -12,43 +12,49 @@
 //! vérifiées, toute incohérence donne `None` (l'appelant repasse alors par la
 //! méthode générale).
 
+use crate::codecs::{Codec, Coded};
 use std::io::{Read, Seek, SeekFrom};
 
 /// Taille maximale de la boîte `meta` lue en mémoire.
 const MAX_META: u64 = 1 << 20;
-/// Taille maximale d'un élément extrait (EXIF, vignette).
+/// Taille maximale d'un élément de métadonnées extrait (EXIF, description de grille).
 const MAX_ITEM: u64 = 4 << 20;
+/// Taille maximale d'une image compressée (tuile, image AVIF d'un seul bloc),
+/// lue seulement par l'assistant des miniatures, à la mémoire bornée.
+const MAX_CODED: u64 = 64 << 20;
 /// Boîtes de premier niveau examinées avant d'abandonner.
 const MAX_TOP_BOXES: usize = 64;
+/// Tuiles d'une grille (un iPhone : 48 pour 12 Mpx, 192 pour 48 Mpx).
+const MAX_TILES: usize = 1024;
 /// Éléments, extents, propriétés : au-delà, le fichier est jugé anormal.
 const MAX_ENTRIES: usize = 100_000;
 
-/// Lecteur borné sur un tampon.
-struct Cur<'a> {
+/// Lecteur borné sur un tampon (aussi utilisé pour MP4, même structure de boîtes).
+pub(crate) struct Cur<'a> {
     d: &'a [u8],
     p: usize,
 }
 
 impl<'a> Cur<'a> {
-    fn new(d: &'a [u8]) -> Self {
+    pub(crate) fn new(d: &'a [u8]) -> Self {
         Cur { d, p: 0 }
     }
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.p.checked_add(n)?;
         let s = self.d.get(self.p..end)?;
         self.p = end;
         Some(s)
     }
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
     }
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
     }
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
     }
     /// Entier de 0, 4 ou 8 octets (tailles variables de `iloc`).
@@ -67,10 +73,12 @@ impl<'a> Cur<'a> {
     fn fourcc(&mut self) -> Option<[u8; 4]> {
         self.take(4)?.try_into().ok()
     }
-    /// Boîtes filles : (type, contenu) pour tout le reste du tampon.
-    fn boxes(mut self) -> Option<Vec<([u8; 4], &'a [u8])>> {
+    /// Boîtes filles : (type, contenu) pour tout le reste du tampon. Moins de
+    /// 8 octets en fin de tampon ne forment pas une boîte : ignorés (QuickTime
+    /// termine certaines listes par 4 octets nuls, Apple le fait toujours).
+    pub(crate) fn boxes(mut self) -> Option<Vec<([u8; 4], &'a [u8])>> {
         let mut out = Vec::new();
-        while self.p < self.d.len() {
+        while self.d.len() - self.p >= 8 {
             let start = self.p;
             let size = self.u32()? as u64;
             let typ = self.fourcc()?;
@@ -121,12 +129,30 @@ pub struct Heif {
 
 /// Vignette intégrée, prête à décoder.
 pub struct Thumbnail {
-    /// Flux HEVC « Annex B » (codes de départ + VPS/SPS/PPS + image).
-    pub annexb: Vec<u8>,
+    pub pic: Coded,
+    /// Transformations d'affichage, dans l'ordre où elles s'appliquent.
+    pub transforms: Vec<Transform>,
+    /// Couleur déclarée (`colr` nclx) : matrice H.273 et plage pleine.
+    pub colour: Option<(u16, bool)>,
+}
+
+/// Image principale, prête à décoder : une image HEVC ou AV1, ou une grille
+/// de tuiles (le cas des photos d'iPhone, en tuiles HEVC de 512 × 512).
+pub struct Primary {
+    pub codec: Codec,
+    pub bits: u8,
+    /// Données autonomes de chaque tuile, ligne par ligne (une seule sans grille).
+    pub tiles: Vec<Vec<u8>>,
+    pub columns: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    /// Taille finale : la grille assemblée est recadrée à cette taille.
     pub width: u32,
     pub height: u32,
     /// Transformations d'affichage, dans l'ordre où elles s'appliquent.
     pub transforms: Vec<Transform>,
+    /// Couleur déclarée (`colr` nclx) : matrice H.273 et plage pleine.
+    pub colour: Option<(u16, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,8 +264,8 @@ impl Heif {
             .filter_map(|&n| self.props.get(usize::from(n).checked_sub(1)?))
     }
 
-    /// Contenu d'un élément, borné à [`MAX_ITEM`].
-    fn read_item<R: Read + Seek>(&self, r: &mut R, id: u32) -> Option<Vec<u8>> {
+    /// Contenu d'un élément, borné à `max` octets.
+    fn read_item<R: Read + Seek>(&self, r: &mut R, id: u32, max: u64) -> Option<Vec<u8>> {
         let loc = self.locs.iter().find(|l| l.id == id)?;
         let origin = match loc.method {
             0 => 0,
@@ -248,7 +274,7 @@ impl Heif {
         };
         let mut out = Vec::new();
         for &(off, len) in &loc.extents {
-            if len == 0 || out.len() as u64 + len > MAX_ITEM {
+            if len == 0 || out.len() as u64 + len > max {
                 return None;
             }
             if loc.method == 1 {
@@ -275,7 +301,7 @@ impl Heif {
             .copied()
             .find(|i| self.refs.iter().any(|(t, from, to)| t == b"cdsc" && from == i && to.contains(&self.primary)))
             .or_else(|| exif_items.first().copied())?;
-        let data = self.read_item(r, id)?;
+        let data = self.read_item(r, id, MAX_ITEM)?;
         // 4 octets : décalage jusqu'à l'en-tête TIFF (souvent après « Exif\0\0 »).
         let mut c = Cur::new(&data);
         let skip = c.u32()? as usize;
@@ -284,44 +310,180 @@ impl Heif {
         (tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")).then(|| tiff.to_vec())
     }
 
-    /// Vignette intégrée de l'image principale (HEVC uniquement).
+    /// Vignette intégrée de l'image principale.
     pub fn thumbnail<R: Read + Seek>(&self, r: &mut R) -> Option<Thumbnail> {
         let id = self
             .refs
             .iter()
             .filter(|(t, _, to)| t == b"thmb" && to.contains(&self.primary))
             .map(|(_, from, _)| *from)
-            .find(|&i| self.item_type(i) == Some(*b"hvc1"))?;
-        let (mut hvcc, mut dims, mut transforms) = (None, None, Vec::new());
+            .find(|&i| matches!(self.item_type(i), Some(t) if &t == b"hvc1" || &t == b"av01"))?;
+        let pic = self.coded_item(r, id)?;
+        let colour = self.colour_of(id).or_else(|| self.colour_of(self.primary));
+        Some(Thumbnail { pic, transforms: self.transforms_of(id)?, colour })
+    }
+
+    /// L'image a-t-elle un plan de transparence (élément auxiliaire `alpha`) ?
+    pub fn has_alpha(&self) -> bool {
+        self.refs.iter().filter(|(t, _, to)| t == b"auxl" && to.contains(&self.primary)).any(|(_, aux, _)| {
+            self.props_of(*aux).any(|(t, d)| {
+                let urn = d.get(4..).unwrap_or(&[]);
+                t == b"auxC" && (urn.windows(5).any(|w| w == b"alpha") || urn.starts_with(b"urn:mpeg:hevc:2015:auxid:1\0"))
+            })
+        })
+    }
+
+    /// Image principale (HEVC ou AV1, seule ou en grille de tuiles).
+    pub fn primary<R: Read + Seek>(&self, r: &mut R) -> Option<Primary> {
+        let id = self.primary;
+        let transforms = self.transforms_of(id)?;
+        match &self.item_type(id)? {
+            b"hvc1" | b"av01" => {
+                let p = self.coded_item(r, id)?;
+                let colour = self.colour_of(id);
+                let (w, h) = (p.width, p.height);
+                Some(Primary { codec: p.codec, bits: p.bits, tiles: vec![p.data], columns: 1, tile_width: w, tile_height: h, width: w, height: h, transforms, colour })
+            }
+            b"grid" => {
+                // ImageGrid : version, drapeaux, lignes − 1, colonnes − 1, taille finale.
+                let desc = self.read_item(r, id, MAX_ITEM)?;
+                let mut c = Cur::new(&desc);
+                c.u8()?;
+                let flags = c.u8()?;
+                let rows = u32::from(c.u8()?) + 1;
+                let columns = u32::from(c.u8()?) + 1;
+                let (width, height) = if flags & 1 == 0 { (u32::from(c.u16()?), u32::from(c.u16()?)) } else { (c.u32()?, c.u32()?) };
+                let ids = &self.refs.iter().find(|(t, from, _)| t == b"dimg" && *from == id)?.2;
+                if ids.len() != (rows * columns) as usize || ids.len() > MAX_TILES {
+                    return None;
+                }
+                let mut tiles = Vec::with_capacity(ids.len());
+                let mut kind = None;
+                for &t in ids {
+                    let p = self.coded_item(r, t)?;
+                    let k = (p.codec, p.bits, p.width, p.height);
+                    if *kind.get_or_insert(k) != k {
+                        return None;
+                    }
+                    tiles.push(p.data);
+                }
+                let (codec, bits, tile_width, tile_height) = kind?;
+                // Les tuiles doivent couvrir l'image finale.
+                if u64::from(columns) * u64::from(tile_width) < u64::from(width) || u64::from(rows) * u64::from(tile_height) < u64::from(height) {
+                    return None;
+                }
+                let colour = self.colour_of(id).or_else(|| self.colour_of(*ids.first()?));
+                Some(Primary { codec, bits, tiles, columns, tile_width, tile_height, width, height, transforms, colour })
+            }
+            _ => None,
+        }
+    }
+
+    /// Tests : configuration `hvcC`, données brutes et taille de la vignette.
+    #[cfg(test)]
+    pub(crate) fn thumbnail_parts<R: Read + Seek>(&self, r: &mut R) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
+        let id = self.refs.iter().find(|(t, _, to)| t == b"thmb" && to.contains(&self.primary))?.1;
+        let hvcc = self.props_of(id).find(|(t, _)| t == b"hvcC")?.1.clone();
+        let p = self.coded_item(r, id)?;
+        Some((hvcc, self.read_item(r, id, MAX_ITEM)?, p.width, p.height))
+    }
+
+    /// Couleur `colr` de type nclx d'un élément (les profils ICC n'en disent rien).
+    fn colour_of(&self, id: u32) -> Option<(u16, bool)> {
+        self.props_of(id).filter(|(t, _)| t == b"colr").find_map(|(_, d)| nclx(d))
+    }
+
+    /// Rotations et miroirs d'affichage associés à un élément, dans l'ordre.
+    fn transforms_of(&self, id: u32) -> Option<Vec<Transform>> {
+        let mut out = Vec::new();
         for (t, d) in self.props_of(id) {
             let mut c = Cur::new(d);
             match t {
-                b"hvcC" => hvcc = Some(d.as_slice()),
-                b"ispe" => {
-                    c.take(4)?;
-                    dims = Some((c.u32()?, c.u32()?));
-                }
-                b"irot" => transforms.push(Transform::Rotate(c.u8()? & 3)),
-                b"imir" => transforms.push(if c.u8()? & 1 == 0 { Transform::MirrorHorizontal } else { Transform::MirrorVertical }),
+                b"irot" => out.push(Transform::Rotate(c.u8()? & 3)),
+                b"imir" => out.push(if c.u8()? & 1 == 0 { Transform::MirrorHorizontal } else { Transform::MirrorVertical }),
                 _ => {}
             }
         }
-        let (width, height) = dims?;
-        let mut annexb = parameter_sets(hvcc?)?;
-        let length_size = usize::from(hvcc?.get(21)? & 3) + 1;
-        let data = self.read_item(r, id)?;
-        let mut c = Cur::new(&data);
-        while c.p < data.len() {
-            let len = match length_size {
-                1 => u64::from(c.u8()?),
-                2 => u64::from(c.u16()?),
-                4 => u64::from(c.u32()?),
-                _ => return None,
-            };
-            annexb.extend_from_slice(&[0, 0, 0, 1]);
-            annexb.extend_from_slice(c.take(usize::try_from(len).ok()?)?);
+        Some(out)
+    }
+
+    /// Élément HEVC (`hvc1`) ou AV1 (`av01`) prêt à décoder, avec sa taille
+    /// (`ispe`) et sa profondeur.
+    fn coded_item<R: Read + Seek>(&self, r: &mut R, id: u32) -> Option<Coded> {
+        let typ = self.item_type(id)?;
+        let (mut config, mut dims) = (None, None);
+        for (t, d) in self.props_of(id) {
+            match t {
+                b"hvcC" | b"av1C" => config = Some((*t, d.as_slice())),
+                b"ispe" => {
+                    let mut c = Cur::new(d);
+                    c.take(4)?;
+                    dims = Some((c.u32()?, c.u32()?));
+                }
+                _ => {}
+            }
         }
-        Some(Thumbnail { annexb, width, height, transforms })
+        let ((width, height), (kind, conf)) = (dims?, config?);
+        let data = self.read_item(r, id, MAX_CODED)?;
+        match (&typ, &kind) {
+            (b"hvc1", b"hvcC") => Some(Coded { codec: Codec::Hevc, data: annexb(conf, &data)?, width, height, bits: hvcc_bits(conf) }),
+            // av1C : 4 octets, puis l'en-tête de séquence à placer devant l'image.
+            (b"av01", b"av1C") => Some(Coded { codec: Codec::Av1, data: [conf.get(4..)?, &data].concat(), width, height, bits: av1c_bits(conf) }),
+            _ => None,
+        }
+    }
+}
+
+/// Image HEVC (unités NAL préfixées par leur longueur, comme dans HEIF et
+/// MP4) → flux Annex B autonome : VPS/SPS/PPS de `hvcC`, puis chaque unité
+/// précédée d'un code de départ.
+pub(crate) fn annexb(hvcc: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    nal_stream(parameter_sets(hvcc)?, usize::from(hvcc.get(21)? & 3) + 1, data)
+}
+
+/// Unités NAL préfixées par leur longueur (`length_size` octets) → Annex B,
+/// à la suite des paramètres `out` (déjà en Annex B). Sert à HEVC et H.264.
+pub(crate) fn nal_stream(mut out: Vec<u8>, length_size: usize, data: &[u8]) -> Option<Vec<u8>> {
+    let mut c = Cur::new(data);
+    while c.p < data.len() {
+        let len = match length_size {
+            1 => u64::from(c.u8()?),
+            2 => u64::from(c.u16()?),
+            4 => u64::from(c.u32()?),
+            _ => return None,
+        };
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(c.take(usize::try_from(len).ok()?)?);
+    }
+    Some(out)
+}
+
+/// Profondeur de luminance annoncée par `hvcC` (8 par défaut).
+pub(crate) fn hvcc_bits(hvcc: &[u8]) -> u8 {
+    hvcc.get(17).map_or(8, |b| 8 + (b & 7))
+}
+
+/// Profondeur annoncée par `av1C` (high_bitdepth, twelve_bit).
+pub(crate) fn av1c_bits(av1c: &[u8]) -> u8 {
+    match av1c.get(2).map_or(0, |b| b & 0x60) {
+        0x60 => 12,
+        0x40 => 10,
+        _ => 8,
+    }
+}
+
+/// Contenu d'une boîte `colr` → (matrice H.273, plage pleine). `nclx` (ISO)
+/// porte la plage ; `nclc` (QuickTime) non : vidéo, donc plage réduite.
+pub(crate) fn nclx(colr: &[u8]) -> Option<(u16, bool)> {
+    let mut c = Cur::new(colr);
+    let kind = c.take(4)?;
+    c.u16()?; // primaires
+    c.u16()?; // transfert
+    let matrix = c.u16()?;
+    match kind {
+        b"nclx" => Some((matrix, c.u8()? & 0x80 != 0)),
+        b"nclc" => Some((matrix, false)),
+        _ => None,
     }
 }
 
@@ -492,10 +654,10 @@ mod tests {
         assert!(r.read < 6_000, "{} octets lus", r.read);
 
         let t = h.thumbnail(&mut r).expect("vignette intégrée");
-        assert_eq!((t.width, t.height), (320, 240));
+        assert_eq!((t.pic.width, t.pic.height), (320, 240));
         assert_eq!(t.transforms, vec![Transform::Rotate(3)]);
-        assert_eq!(&t.annexb[..4], &[0, 0, 0, 1]);
-        assert_eq!((t.annexb[4] >> 1) & 0x3f, 32, "le flux commence par le VPS");
+        assert_eq!(&t.pic.data[..4], &[0, 0, 0, 1]);
+        assert_eq!((t.pic.data[4] >> 1) & 0x3f, 32, "le flux commence par le VPS");
     }
 
     #[test]

@@ -8,6 +8,9 @@
 //!   une liaison longue distance ou avec un peu de perte ;
 //! - compression **zstd adaptative** par bloc, désactivée automatiquement pour
 //!   les données incompressibles ;
+//! - **transfert différentiel** : quand une version d'un fichier existe déjà
+//!   de l'autre côté, seules ses parties modifiées voyagent (découpage par le
+//!   contenu, comme les meilleurs outils de sauvegarde) ;
 //! - **reprise** des transferts interrompus et vérification **BLAKE3**.
 //!
 //! Pourquoi c'est plus sûr :
@@ -18,6 +21,7 @@
 
 pub mod client;
 pub mod crypto;
+pub mod delta;
 pub mod link;
 pub mod paths;
 pub mod pipe;

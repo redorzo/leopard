@@ -34,3 +34,12 @@ blake3.workspace = true
 postcard.workspace = true
 kamadak-exif = "0.6"
 qrcode = { version = "0.14", default-features = false }
+# Miniatures décodées en Rust (processus assistant, voir thumb.rs).
+jpeg-decoder = { version = "0.3", default-features = false }
+png = "0.18"
+gif = "0.14"
+image-webp = "0.2"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw", "jpeg"] }
+fast_image_resize = "6"
+jpeg-encoder = "0.7"
+libloading = "0.9"

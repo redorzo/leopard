@@ -131,7 +131,7 @@ async fn end_to_end() {
     assert_eq!(code(&e), Some(ErrorCode::PermissionDenied), "le lien vers l'extérieur doit être bloqué : {e}");
     let dl = tmp("dl");
     let p = Arc::new(Progress::new());
-    let e = client.download_file("data", "evasion/motdepasse.txt", &dl.join("x"), false, false, &p).await.unwrap_err();
+    let e = client.download_file("data", "evasion/motdepasse.txt", &dl.join("x"), false, false, &p, None).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::PermissionDenied));
     assert!(!dl.join("x").exists());
     let e = client.list("partage-inexistant", "").await.unwrap_err();
@@ -157,7 +157,7 @@ async fn end_to_end() {
     let resumed = dl.join("reprise.bin");
     fs::write(part_path(&resumed), &big[..big.len() / 2]).unwrap();
     let p = Arc::new(Progress::new());
-    client.download_file("data", "docs/aleatoire.bin", &resumed, true, true, &p).await.unwrap();
+    client.download_file("data", "docs/aleatoire.bin", &resumed, true, true, &p, None).await.unwrap();
     assert_eq!(fs::read(&resumed).unwrap(), big);
     assert!(!part_path(&resumed).exists());
 
@@ -191,9 +191,9 @@ async fn end_to_end() {
     assert_eq!(fs::read(share_dir.join("uploads/projet/src/main 2.rs")).unwrap(), b"fn main() {}");
 
     // Écriture interdite dans le partage en lecture seule, et noms réservés refusés.
-    let e = client.upload_file(&up.join("projet/photo.jpg"), "ro", "x.jpg", WriteMode::CreateNew, false, false, &p).await.unwrap_err();
+    let e = client.upload_file(&up.join("projet/photo.jpg"), "ro", "x.jpg", WriteMode::CreateNew, false, false, &p, None).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::PermissionDenied));
-    let e = client.upload_file(&up.join("projet/photo.jpg"), "data", "y.ferrite-part", WriteMode::CreateNew, false, false, &p).await.unwrap_err();
+    let e = client.upload_file(&up.join("projet/photo.jpg"), "data", "y.ferrite-part", WriteMode::CreateNew, false, false, &p, None).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::InvalidPath));
     let e = client.remove("data", "").await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::InvalidPath));
@@ -280,6 +280,8 @@ fn exif_app1(date: &str, lat: (u32, u32, u32), lon: (u32, u32, u32)) -> Vec<u8> 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn media_and_thumbnails() {
+    // Miniatures par l'assistant : le vrai binaire du serveur, comme en production.
+    ferrite_server::media::set_thumbnail_helper(PathBuf::from(env!("CARGO_BIN_EXE_ferrite-server")));
     let base = tmp("media");
     let share_dir = base.join("photos");
     fs::create_dir_all(share_dir.join("2023 Marseille")).unwrap();
@@ -366,10 +368,14 @@ async fn media_and_thumbnails() {
 
 /// Serveur de test avec un utilisateur `rw` sur le partage `data`.
 async fn server_with_user(tag: &str) -> (PathBuf, PathBuf, ferrite_server::Running, Client) {
+    server_with(tag, |_| {}).await
+}
+
+async fn server_with(tag: &str, tweak: impl FnOnce(&mut Config)) -> (PathBuf, PathBuf, ferrite_server::Running, Client) {
     let base = tmp(tag);
     let share_dir = base.join("share");
     fs::create_dir_all(&share_dir).unwrap();
-    let cfg = Config {
+    let mut cfg = Config {
         listen: "127.0.0.1:0".into(),
         require_address_validation: false,
         // fsync du fichier et du dossier parent avant/après publication.
@@ -377,6 +383,7 @@ async fn server_with_user(tag: &str) -> (PathBuf, PathBuf, ferrite_server::Runni
         shares: vec![ShareConfig { name: "data".into(), path: share_dir.clone(), read_only: false }],
         ..Config::default()
     };
+    tweak(&mut cfg);
     let data_dir = base.join("server");
     let running = ferrite_server::start(cfg, &data_dir).await.unwrap();
     let id = Identity::generate().unwrap();
@@ -426,21 +433,21 @@ async fn concurrent_uploads_to_the_same_path() {
     fs::write(&part, b"envoi en cours").unwrap();
     let held = fs::File::open(&part).unwrap();
     assert!(ferrite_server::fsutil::try_lock_exclusive(&held).unwrap());
-    let e = client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, true, &p).await.unwrap_err();
+    let e = client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, true, &p, None).await.unwrap_err();
     assert_eq!(code(&e), Some(ErrorCode::Busy), "{e}");
     assert_eq!(fs::read(&part).unwrap(), b"envoi en cours", "partiel d'autrui intact");
     assert!(!share_dir.join("same.bin").exists());
     drop(held);
     // Verrou libéré : l'envoi passe (sans reprise : le partiel contient des octets étrangers).
-    client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, false, &p).await.unwrap();
+    client.upload_file(&la, "data", "same.bin", WriteMode::Replace, false, false, &p, None).await.unwrap();
     assert_eq!(fs::read(share_dir.join("same.bin")).unwrap(), a);
 
     // Vraie concurrence : chacun réussit ou reçoit Busy, et le fichier publié
     // est toujours exactement l'un des deux (jamais un mélange).
     for round in 0..3 {
         let (ra, rb) = tokio::join!(
-            client.upload_file(&la, "data", "race.bin", WriteMode::Replace, round == 1, true, &p),
-            client.upload_file(&lb, "data", "race.bin", WriteMode::Replace, round == 2, true, &p),
+            client.upload_file(&la, "data", "race.bin", WriteMode::Replace, round == 1, true, &p, None),
+            client.upload_file(&lb, "data", "race.bin", WriteMode::Replace, round == 2, true, &p, None),
         );
         for r in [&ra, &rb] {
             if let Err(e) = r {
@@ -455,8 +462,8 @@ async fn concurrent_uploads_to_the_same_path() {
 
     // CreateNew concurrent : un seul gagnant, l'autre reçoit AlreadyExists ou Busy.
     let (ra, rb) = tokio::join!(
-        client.upload_file(&la, "data", "unique.bin", WriteMode::CreateNew, false, false, &p),
-        client.upload_file(&lb, "data", "unique.bin", WriteMode::CreateNew, false, false, &p),
+        client.upload_file(&la, "data", "unique.bin", WriteMode::CreateNew, false, false, &p, None),
+        client.upload_file(&lb, "data", "unique.bin", WriteMode::CreateNew, false, false, &p, None),
     );
     assert!(ra.is_ok() ^ rb.is_ok(), "exactement un envoi publié");
     let loser = if ra.is_err() { ra.unwrap_err() } else { rb.unwrap_err() };
@@ -484,7 +491,7 @@ async fn exec_bit_round_trip() {
     let p = Arc::new(Progress::new());
     for f in [&script, &plain] {
         let name = f.file_name().unwrap().to_str().unwrap();
-        client.upload_file(f, "data", name, WriteMode::Replace, false, false, &p).await.unwrap();
+        client.upload_file(f, "data", name, WriteMode::Replace, false, false, &p, None).await.unwrap();
     }
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&share_dir.join("build.sh")) & 0o111, 0o111, "exécutable côté serveur");
@@ -494,7 +501,7 @@ async fn exec_bit_round_trip() {
     let dl = base.join("dl");
     fs::create_dir_all(&dl).unwrap();
     for name in ["build.sh", "notes.txt"] {
-        client.download_file("data", name, &dl.join(name), false, false, &p).await.unwrap();
+        client.download_file("data", name, &dl.join(name), false, false, &p, None).await.unwrap();
     }
     assert_eq!(mode(&dl.join("build.sh")) & 0o111, 0o111, "exécutable après téléchargement");
     assert_eq!(mode(&dl.join("notes.txt")) & 0o111, 0);
@@ -558,11 +565,132 @@ async fn sparse_file_stays_sparse() {
     let dl = base.join("dl");
     fs::create_dir_all(&dl).unwrap();
     let p = Arc::new(Progress::new());
-    client.download_file("data", "disk.img", &dl.join("disk.img"), false, false, &p).await.unwrap();
+    client.download_file("data", "disk.img", &dl.join("disk.img"), false, false, &p, None).await.unwrap();
     let md = fs::metadata(dl.join("disk.img")).unwrap();
     assert_eq!(md.len(), 64 * 1024 * 1024);
     assert!(md.blocks() * 512 < 4 * 1024 * 1024, "{} octets alloués pour 64 Mio", md.blocks() * 512);
     assert!(fs::read(dl.join("disk.img")).unwrap() == content);
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Transfert différentiel : une version existe déjà de l'autre côté, seules
+/// les parties modifiées voyagent ; le résultat est identique octet par octet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delta_sends_only_what_changed() {
+    use ferrite_core::copy::ConflictPolicy;
+    use std::sync::atomic::Ordering;
+    let (base, share_dir, running, client) = server_with_user("delta").await;
+    let client = Arc::new(client);
+    let v1 = pseudo_random(16 << 20, 11);
+    let mut v2 = v1.clone();
+    v2[8 << 20..(8 << 20) + 100_000].copy_from_slice(&pseudo_random(100_000, 12));
+
+    // Envoi : v1 est sur le serveur, v2 la remplace.
+    fs::create_dir_all(share_dir.join("d")).unwrap();
+    fs::write(share_dir.join("d/vm.img"), &v1).unwrap();
+    let local = base.join("local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("vm.img"), &v2).unwrap();
+    let replace = TransferOptions { conflict: ConflictPolicy::Replace, ..TransferOptions::default() };
+    let p = Arc::new(Progress::new());
+    transfer::upload(client.clone(), vec![local.join("vm.img")], "data".into(), "d".into(), replace, false, p.clone()).await.unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(share_dir.join("d/vm.img")).unwrap() == v2);
+    assert_eq!(p.done_bytes.load(Ordering::Relaxed), v2.len() as u64, "progression exacte");
+    let saved = client.delta_saved();
+    assert!(saved > 15 << 20, "seuls ~100 Ko modifiés devaient voyager ({saved} octets épargnés)");
+
+    // Téléchargement : le serveur a une v3 (v2 allongée) ; la v2 locale sert
+    // de base, et reste intacte (par défaut, les deux versions sont gardées).
+    let v3 = [v2.clone(), pseudo_random(1 << 20, 13)].concat();
+    fs::write(share_dir.join("d/vm.img"), &v3).unwrap();
+    let dl = base.join("dl");
+    fs::create_dir_all(&dl).unwrap();
+    fs::write(dl.join("vm.img"), &v2).unwrap();
+    let p = Arc::new(Progress::new());
+    transfer::download(client.clone(), "data".into(), vec!["d/vm.img".into()], dl.clone(), TransferOptions::default(), false, p.clone())
+        .await
+        .unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(dl.join("vm.img")).unwrap() == v2, "version locale intacte");
+    assert!(fs::read(dl.join("vm 2.img")).unwrap() == v3, "nouvelle version à côté");
+    assert_eq!(p.done_bytes.load(Ordering::Relaxed), v3.len() as u64, "progression exacte");
+    assert!(client.delta_saved() - saved > 15 << 20, "la v2 locale devait servir de base");
+    assert!(!part_path(&dl.join("vm 2.img")).exists());
+    running.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// RAM et SSD comme tampons : un gros fichier remplacé est publié sans
+/// attendre le disque (Linux), son découpage est gardé en cache dès sa
+/// réception, puis sert aux transferts différentiels suivants dans les deux
+/// sens. Le contenu reste exact à chaque étape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ram_and_ssd_buffers() {
+    use ferrite_core::copy::ConflictPolicy;
+    let (base, share_dir, running, client) = server_with("tampons", |c| {
+        c.fsync = false;
+        c.signature_precompute_mb = 1;
+    })
+    .await;
+    let client = Arc::new(client);
+    let sigs = base.join("server/signatures");
+    let count = |d: &Path| fs::read_dir(d).map(|r| r.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "sig")).count()).unwrap_or(0);
+    // Jusqu'à 60 s : l'écriture de fond (`fsync`) peut être longue sur une machine chargée.
+    let wait_for = |what: &dyn Fn() -> bool| {
+        for _ in 0..1200 {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    let edit = |data: &[u8], at: usize, seed: u64| {
+        let mut v = data.to_vec();
+        v[at..at + 70_000].copy_from_slice(&pseudo_random(70_000, seed));
+        v
+    };
+    let v1 = pseudo_random(16 << 20, 31);
+    fs::create_dir_all(share_dir.join("d")).unwrap();
+    fs::write(share_dir.join("d/vm.img"), &v1).unwrap();
+    let local = base.join("local");
+    fs::create_dir_all(&local).unwrap();
+    let replace = || TransferOptions { conflict: ConflictPolicy::Replace, ..TransferOptions::default() };
+
+    // v2 remplace v1 : publication rapide, puis découpage d'avance en cache.
+    let v2 = edit(&v1, 5 << 20, 32);
+    fs::write(local.join("vm.img"), &v2).unwrap();
+    let p = Arc::new(Progress::new());
+    transfer::upload(client.clone(), vec![local.join("vm.img")], "data".into(), "d".into(), replace(), false, p.clone()).await.unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(share_dir.join("d/vm.img")).unwrap() == v2);
+    assert!(wait_for(&|| count(&sigs) >= 1), "découpage de v2 gardé en cache");
+    let leftovers = || fs::read_dir(share_dir.join("d")).unwrap().flatten().filter(|e| e.file_name() != "vm.img").count();
+    assert!(wait_for(&|| leftovers() == 0), "ni ancienne version ni fichier partiel ne restent");
+
+    // v3 remplace v2 : l'empreinte de v2 vient du cache.
+    let saved = client.delta_saved();
+    let v3 = edit(&v2, 11 << 20, 33);
+    fs::write(local.join("vm.img"), &v3).unwrap();
+    let p = Arc::new(Progress::new());
+    transfer::upload(client.clone(), vec![local.join("vm.img")], "data".into(), "d".into(), replace(), false, p.clone()).await.unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(share_dir.join("d/vm.img")).unwrap() == v3);
+    assert!(client.delta_saved() - saved > 15 << 20);
+    assert!(wait_for(&|| count(&sigs) >= 2), "découpage de v3 gardé en cache");
+
+    // Réception de v3 contre une copie locale modifiée : servie depuis le cache.
+    let saved = client.delta_saved();
+    let dl = base.join("dl");
+    fs::create_dir_all(&dl).unwrap();
+    fs::write(dl.join("vm.img"), edit(&v3, 1 << 20, 34)).unwrap();
+    let p = Arc::new(Progress::new());
+    transfer::download(client.clone(), "data".into(), vec!["d/vm.img".into()], dl.clone(), replace(), false, p.clone()).await.unwrap();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert!(fs::read(dl.join("vm.img")).unwrap() == v3);
+    assert!(client.delta_saved() - saved > 15 << 20);
     running.shutdown();
     let _ = fs::remove_dir_all(&base);
 }

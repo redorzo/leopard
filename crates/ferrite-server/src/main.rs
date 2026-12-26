@@ -101,6 +101,12 @@ enum ShareCmd {
 }
 
 fn main() -> Result<()> {
+    // Assistant de miniatures (relancé par le serveur lui-même, voir thumb.rs) :
+    // avant tout le reste, pour démarrer en ~1 ms.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == ferrite_server::thumb::HELPER_ARG) {
+        std::process::exit(ferrite_server::thumb::helper_main(&args[2..]));
+    }
     let cli = Cli::parse();
     let dir = cli.dir.clone().unwrap_or_else(ferrite_server::default_data_dir);
     let cfg_path = dir.join("config.toml");
@@ -138,6 +144,13 @@ fn main() -> Result<()> {
         Cmd::Run => {
             init_logging();
             let cfg = Config::load(&cfg_path).context("lancez d'abord `ferrite-server init`")?;
+            // Assistant de miniatures : ce même exécutable. Sous Linux,
+            // /proc/self/exe reste valable même si le binaire est remplacé
+            // pendant une mise à jour.
+            match if cfg!(target_os = "linux") { Ok(PathBuf::from("/proc/self/exe")) } else { std::env::current_exe() } {
+                Ok(exe) => ferrite_server::media::set_thumbnail_helper(exe),
+                Err(e) => tracing::warn!("assistant de miniatures indisponible : {e}"),
+            }
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(async move {
                 let running = ferrite_server::start(cfg.clone(), &dir).await?;

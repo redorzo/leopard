@@ -6,8 +6,9 @@
 //! la latence est payée ~300 fois au lieu de 25 000.
 
 use crate::client::{Client, is_not_found};
+use crate::delta;
 use crate::paths;
-use crate::proto::WriteMode;
+use crate::proto::{RemoteError, WriteMode};
 use anyhow::{Context, Result, anyhow, bail};
 use ferrite_core::copy::{ConflictPolicy, Resolution, is_identical, resolve_local, walk_tree};
 use ferrite_core::entry::system_time_to_unix;
@@ -218,7 +219,11 @@ async fn download_inner(
                 };
                 progress.set_current(paths::basename(&t.remote).to_string());
                 let compress = opts.compression.for_name(&t.remote);
-                let res = retry(&progress, || client.download_file(&share, &t.remote, &path, compress, opts.resume, &progress)).await;
+                // Version locale existante (remplacée ou gardée à côté) : base
+                // d'un transfert différentiel.
+                let basis = (delta::eligible(t.size) && std::fs::metadata(&t.local).is_ok_and(|m| m.is_file() && delta::eligible(m.len()))).then(|| t.local.clone());
+                let basis = basis.as_deref().map(|b| (b, t.size));
+                let res = retry(&progress, || fetch(&client, &share, &t.remote, &path, compress, opts.resume, &progress, basis)).await;
                 match res {
                     Ok(()) => progress.file_done(),
                     Err(e) if progress.is_cancelled() => drop(e),
@@ -378,6 +383,49 @@ struct UploadTask {
     remote: String,
     size: u64,
     mode: WriteMode,
+    /// Fichier distant existant, base d'un envoi différentiel.
+    basis: Option<String>,
+}
+
+/// Le différentiel a-t-il échoué parce que le serveur ne le connaît pas
+/// (version antérieure : flux fermé sans réponse) ? Une erreur annoncée par
+/// le serveur (base modifiée entre-temps, occupé…) ne le désactive pas.
+fn delta_unsupported(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RemoteError>().is_none()
+}
+
+/// Téléchargement, en différentiel s'il y a une version locale ; repli sur
+/// l'envoi complet si le différentiel échoue.
+#[allow(clippy::too_many_arguments)]
+async fn fetch(client: &Client, share: &str, remote: &str, path: &Path, compress: bool, resume: bool, progress: &Arc<Progress>, basis: Option<(&Path, u64)>) -> Result<()> {
+    if let Some(b) = basis
+        && client.delta_enabled()
+    {
+        match client.download_file(share, remote, path, compress, false, progress, Some(b)).await {
+            Ok(()) => return Ok(()),
+            Err(e) if progress.is_cancelled() => return Err(e),
+            Err(e) if delta_unsupported(&e) => client.disable_delta(),
+            Err(_) => {}
+        }
+    }
+    client.download_file(share, remote, path, compress, resume, progress, None).await
+}
+
+/// Envoi, en différentiel s'il existe une version distante ; repli sur
+/// l'envoi complet si le différentiel échoue.
+#[allow(clippy::too_many_arguments)]
+async fn send(client: &Client, t: &UploadTask, share: &str, compress: bool, resume: bool, progress: &Arc<Progress>) -> Result<()> {
+    if let Some(b) = &t.basis
+        && client.delta_enabled()
+    {
+        match client.upload_file(&t.local, share, &t.remote, t.mode, compress, false, progress, Some(b)).await {
+            Ok(()) => return Ok(()),
+            Err(e) if progress.is_cancelled() => return Err(e),
+            Err(e) if delta_unsupported(&e) => client.disable_delta(),
+            Err(_) => {}
+        }
+    }
+    client.upload_file(&t.local, share, &t.remote, t.mode, compress, resume, progress, None).await
 }
 
 /// Envoie des éléments locaux (fichiers ou dossiers) dans le dossier distant `dest`.
@@ -495,9 +543,11 @@ async fn upload_inner(
     let mut skipped = 0u64;
     for (local, remote, size, mtime) in files {
         match existing.get(&remote) {
-            None => tasks.push(UploadTask { local, remote, size, mode: WriteMode::CreateNew }),
+            None => tasks.push(UploadTask { local, remote, size, mode: WriteMode::CreateNew, basis: None }),
             Some(e) => {
                 let identical = e.kind == EntryKind::File && is_identical(size, mtime, e.size, e.mtime);
+                // Version distante existante : base d'un envoi différentiel.
+                let basis = (e.kind == EntryKind::File && delta::eligible(e.size) && delta::eligible(size)).then(|| remote.clone());
                 match opts.conflict {
                     ConflictPolicy::Skip => {
                         if !identical {
@@ -513,12 +563,12 @@ async fn upload_inner(
                     ConflictPolicy::SmartKeepBoth => {
                         let unique = remote_unique(&names, paths::parent(&remote), paths::basename(&remote));
                         names.insert(unique.clone());
-                        tasks.push(UploadTask { local, remote: unique, size, mode: WriteMode::CreateNew });
+                        tasks.push(UploadTask { local, remote: unique, size, mode: WriteMode::CreateNew, basis });
                     }
                     ConflictPolicy::Replace if e.is_dir() => {
                         progress.error(format!("{remote} : un dossier porte déjà ce nom"));
                     }
-                    ConflictPolicy::Replace => tasks.push(UploadTask { local, remote, size, mode: WriteMode::Replace }),
+                    ConflictPolicy::Replace => tasks.push(UploadTask { local, remote, size, mode: WriteMode::Replace, basis }),
                 }
             }
         }
@@ -568,10 +618,7 @@ async fn upload_inner(
                 // Reprise pour les gros fichiers seulement : les petits partent
                 // en envoi direct, sans attendre le serveur (voir `upload_file`).
                 let resume = opts.resume && t.size >= BIG_FILE;
-                let res = retry(&progress, || {
-                    client.upload_file(&t.local, &share, &t.remote, t.mode, compress, resume, &progress)
-                })
-                .await;
+                let res = retry(&progress, || send(&client, &t, &share, compress, resume, &progress)).await;
                 match res {
                     Ok(()) => progress.file_done(),
                     Err(e) if progress.is_cancelled() => drop(e),

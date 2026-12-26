@@ -427,7 +427,9 @@ const CHILD_FD: libc::c_int = 3;
 /// possible). Si `input` est fourni, l'outil le reçoit comme descripteur n° 3
 /// (`/dev/fd/3`) : il lit exactement le fichier ouvert dans le bac à sable,
 /// jamais un chemin qui pourrait être remplacé entre-temps.
-async fn run(cmd: &str, args: &[&OsStr], input: Option<&OwnedFd>) -> Result<()> {
+async fn run(cmd: impl AsRef<OsStr>, args: &[&OsStr], input: Option<&OwnedFd>) -> Result<()> {
+    let cmd = cmd.as_ref();
+    let name = Path::new(cmd).file_name().unwrap_or(cmd).to_string_lossy().into_owned();
     let mut c = tokio::process::Command::new(cmd);
     c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     c.kill_on_drop(true);
@@ -464,9 +466,9 @@ async fn run(cmd: &str, args: &[&OsStr], input: Option<&OwnedFd>) -> Result<()> 
     let status = tokio::time::timeout(Duration::from_secs(45), c.status())
         .await
         .context("délai dépassé")?
-        .with_context(|| format!("{cmd} introuvable"))?;
+        .with_context(|| format!("{name} introuvable"))?;
     if !status.success() {
-        bail!("{cmd} a échoué ({status})");
+        bail!("{name} a échoué ({status})");
     }
     Ok(())
 }
@@ -539,6 +541,16 @@ fn private_copy(file: &std::fs::File, work: &Path, ext: &str) -> Result<PathBuf>
 /// - `qlmanage` et `ffmpeg` lisent `/dev/fd/3`, hérité du serveur.
 pub async fn generate(file: std::fs::File, ext: &str, kind: MediaKind, max: u32, out: &Path, work: &Path) -> Result<()> {
     let fd = high_fd(&file)?;
+    // Photos et vidéos courantes : décodées dans un processus assistant (voir
+    // thumb.rs), 2 à 14 fois plus vite que par les outils ci-dessous, qui
+    // restent le recours (MKV, MTS, JPEG CMJN, images transparentes…).
+    let native = match kind {
+        MediaKind::Photo => native_ext(ext),
+        MediaKind::Video => matches!(ext.to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2" | "avi"),
+    };
+    if native && generate_native(&fd, max, out).await.is_ok() && out.exists() {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     {
         // sips peut répondre 0 sans rien produire : on vérifie la sortie.
@@ -581,6 +593,30 @@ pub async fn generate(file: std::fs::File, ext: &str, kind: MediaKind, max: u32,
     generate_ffmpeg(&fd, kind, max, out).await
 }
 
+static THUMB_HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Exécutable à relancer en assistant de miniatures (`thumb::HELPER_ARG`) : le
+/// serveur lui-même. Sans cet appel (bibliothèque, tests), seuls les outils
+/// externes servent.
+pub fn set_thumbnail_helper(exe: PathBuf) {
+    let _ = THUMB_HELPER.set(exe);
+}
+
+/// Formats que l'assistant décode lui-même.
+fn native_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "jpe" | "png" | "gif" | "webp" | "tif" | "tiff" | "heic" | "heif" | "hif" | "avif" | "dng" | "cr2" | "nef" | "nrw" | "arw" | "orf" | "rw2" | "raf" | "pef" | "srw"
+    )
+}
+
+async fn generate_native(fd: &OwnedFd, max: u32, out: &Path) -> Result<()> {
+    let exe = THUMB_HELPER.get().context("assistant de miniatures non configuré")?;
+    rewind(fd);
+    let max = max.to_string();
+    run(exe, &[OsStr::new(crate::thumb::HELPER_ARG), OsStr::new(&max), out.as_os_str()], Some(fd)).await
+}
+
 /// Miniature depuis la vignette HEVC intégrée au HEIC, si elle est assez
 /// grande pour la taille demandée (rotation et miroir d'affichage appliqués).
 #[cfg(not(target_os = "macos"))]
@@ -590,11 +626,14 @@ async fn generate_heif_embedded(file: &std::fs::File, max: u32, out: &Path, work
     f.seek(SeekFrom::Start(0))?;
     let h = Heif::parse(&mut f).context("table HEIF illisible")?;
     let t = h.thumbnail(&mut f).context("pas de vignette intégrée")?;
+    if t.pic.codec != crate::codecs::Codec::Hevc {
+        bail!("vignette intégrée non HEVC");
+    }
     // Assez grande (à 20 % près) : sinon l'image complète, pour ne rien flouter.
-    if (t.width.max(t.height) as f64) < max as f64 * 0.8 {
+    if (t.pic.width.max(t.pic.height) as f64) < max as f64 * 0.8 {
         bail!("vignette intégrée trop petite");
     }
-    let tmp = private_tmp(work, "hevc", &t.annexb)?;
+    let tmp = private_tmp(work, "hevc", &t.pic.data)?;
     let mut filters: Vec<String> = t
         .transforms
         .iter()

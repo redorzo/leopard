@@ -22,7 +22,9 @@ use ferrite_core::entry::{system_time_to_unix, unix_to_system_time};
 use ferrite_core::{Entry, EntryKind};
 use ferrite_net::client::part_path;
 use ferrite_net::paths::{self, PathError};
-use ferrite_net::pipe::{self, ReadItem};
+use crate::sigcache::Key;
+use ferrite_net::delta;
+use ferrite_net::pipe::{self, Basis, ReadItem};
 use ferrite_net::proto::{self, ErrorCode, LIST_BATCH, MAX_FRAME, MediaItem, Msg, WriteMode, kind};
 use quinn::{RecvStream, SendStream, VarInt};
 use rayon::prelude::*;
@@ -264,32 +266,99 @@ async fn dispatch(
             .await?;
             let offset = if offset > size { 0 } else { offset };
             wire::write_msg(send, &Msg::ReadStart { size, mtime, offset, exec }).await?;
-            // Si le client cesse de lire, l'écriture expire : `rx` est abandonné
-            // et le thread de lecture s'arrête de lui-même.
-            let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
-            let mut frames = 0u32;
-            while let Some(item) = rx.recv().await {
-                match item? {
-                    ReadItem::Chunk { kind, data, .. } => {
-                        wire::write_frame(send, kind, &data).await?;
-                        frames += 1;
-                        if frames.is_multiple_of(REVOKE_CHECK_FRAMES) {
-                            still_allowed(state, session, &s, false)?;
-                        }
-                    }
-                    ReadItem::End { hash, bytes } => {
-                        wire::write_msg(send, &Msg::ReadDone { hash, bytes }).await?;
-                        break;
-                    }
-                }
+            let rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
+            stream_file(rx, send, state, session, &s).await?;
+        }
+        Msg::ReadDelta { share: s, path, compress, avg, count } => {
+            let sh = share(state, user, &s, false)?;
+            audit(session, "read-delta", &s, &path);
+            let rel = paths::sanitize(&path)?;
+            let _permit = heavy(state)?;
+            // Empreintes des morceaux que le client possède déjà.
+            let list = read_list(recv, count as usize, 16).await?;
+            let have = delta::decode_hashes(&list, count as usize).map_err(|e| herr(ErrorCode::BadRequest, e.to_string()))?;
+            let (file, size, mtime, exec) = open_for_read(sh, rel).await?;
+            if !delta::eligible(size) {
+                return Err(herr(ErrorCode::Unsupported, "taille hors du transfert différentiel"));
             }
+            // Découpage en cache (SSD) avec le BLAKE3 entier : seules les
+            // parties à envoyer sont lues sur le disque.
+            let cache = state.sigs.clone();
+            let (file, key, cached) = blocking(move || {
+                let key = Key::of(&file.metadata()?, avg);
+                let cached = cache.get(&key).and_then(|c| Some((c.chunks, c.whole?)));
+                Ok((file, key, cached))
+            })
+            .await?;
+            wire::write_msg(send, &Msg::ReadStart { size, mtime, offset: 0, exec }).await?;
+            let rx = match cached {
+                Some((chunks, whole)) => delta::spawn_cached_reader(file, chunks, whole, have, compress),
+                None => {
+                    // Le découpage obtenu au passage est gardé pour la prochaine fois.
+                    let cache = state.sigs.clone();
+                    let keep: delta::OnDone = Box::new(move |f, chunks, whole| {
+                        if f.metadata().is_ok_and(|m| Key::of(&m, avg) == key) {
+                            cache.put(&key, &chunks, Some(whole));
+                        }
+                    });
+                    let cacheable = size / u64::from(avg.max(1)) <= delta::MAX_CHUNKS as u64 / 2;
+                    delta::spawn_delta_reader(file, avg, have, compress, cacheable.then_some(keep))
+                }
+            };
+            stream_file(rx, send, state, session, &s).await?;
+        }
+        Msg::Signature { share: s, path } => {
+            // Lecture seule suffit : on n'apprend rien de plus qu'en lisant le fichier.
+            let sh = share(state, user, &s, false)?;
+            audit(session, "signature", &s, &path);
+            let rel = paths::sanitize(&path)?;
+            let _permit = heavy(state)?;
+            let (file, size, ..) = open_for_read(sh, rel).await?;
+            if !delta::eligible(size) {
+                return Err(herr(ErrorCode::Unsupported, "taille hors du transfert différentiel"));
+            }
+            let avg = delta::average_for(size);
+            // Découpage en cache (SSD) : l'ancienne version n'est pas relue
+            // sur le disque dur.
+            let cache = state.sigs.clone();
+            let chunks = blocking(move || {
+                let key = Key::of(&file.metadata()?, avg);
+                if let Some(c) = cache.get(&key) {
+                    return Ok(c.chunks);
+                }
+                let chunks = delta::signature(&file, avg)?;
+                if Key::of(&file.metadata()?, avg) == key {
+                    cache.put(&key, &chunks, None);
+                }
+                Ok(chunks)
+            })
+            .await?;
+            wire::write_msg(send, &Msg::SignatureResult { avg, count: chunks.len() as u32 }).await?;
+            wire::write_frame(send, kind::RAW, &delta::encode_lengths(&chunks)).await?;
+            wire::write_frame(send, kind::RAW, &delta::encode_hashes(&chunks)).await?;
+        }
+        Msg::WriteDelta { share: s, path, size, mtime, mode, exec, basis, count } => {
+            let sh = share(state, user, &s, true)?;
+            audit(session, "write-delta", &s, &path);
+            let rel = paths::sanitize_target(&path)?;
+            let base_rel = paths::sanitize(&basis)?;
+            let _permit = heavy(state)?;
+            let list = read_list(recv, count as usize, 4).await?;
+            let chunks = delta::decode_lengths(&list, count as usize).map_err(|e| herr(ErrorCode::BadRequest, e.to_string()))?;
+            let (file, base_size, ..) = open_for_read(sh, base_rel).await?;
+            // Les morceaux annoncés doivent tenir dans la version de base actuelle.
+            if chunks.last().is_some_and(|&(at, len)| at + u64::from(len) > base_size) {
+                return Err(herr(ErrorCode::Integrity, "la version de base a changé"));
+            }
+            let req = WriteReq { rel, size, mtime, resume: false, mode, exec, basis: Some(Basis { file, chunks }) };
+            handle_write(state, session, sh, &s, req, send, recv).await?;
         }
         Msg::Write { share: s, path, size, mtime, resume, mode, exec } => {
             let sh = share(state, user, &s, true)?;
             audit(session, "write", &s, &path);
             let rel = paths::sanitize_target(&path)?;
             let _permit = heavy(state)?;
-            let req = WriteReq { rel, size, mtime, resume, mode, exec };
+            let req = WriteReq { rel, size, mtime, resume, mode, exec, basis: None };
             handle_write(state, session, sh, &s, req, send, recv).await?;
         }
         Msg::Mkdir { share: s, path } => {
@@ -670,6 +739,65 @@ struct WriteReq {
     resume: bool,
     mode: WriteMode,
     exec: bool,
+    /// Version de base d'une écriture différentielle.
+    basis: Option<Basis>,
+}
+
+/// Ouvre un fichier du partage en lecture : (fichier, taille, date, exécutable).
+async fn open_for_read(sh: &Share, rel: PathBuf) -> HResult<(std::fs::File, u64, Option<i64>, bool)> {
+    let dir = sh.dir.clone();
+    blocking(move || {
+        let f = dir.open(&rel)?.into_std();
+        let md = f.metadata()?;
+        if md.is_dir() {
+            return Err(herr(ErrorCode::BadRequest, "c'est un dossier"));
+        }
+        let mtime = md.modified().ok().map(system_time_to_unix);
+        Ok((f, md.len(), mtime, pipe::is_exec(&md)))
+    })
+    .await
+}
+
+/// Liste brute qui suit une requête différentielle : exactement `count`
+/// éléments de `size` octets, jamais plus que le plafond du différentiel.
+async fn read_list(recv: &mut RecvStream, count: usize, size: usize) -> HResult<Vec<u8>> {
+    if count > delta::MAX_CHUNKS {
+        return Err(herr(ErrorCode::BadRequest, "trop de morceaux"));
+    }
+    let mut buf = Vec::new();
+    match wire::read_frame(recv, &mut buf, count * size).await {
+        Ok(Some(kind::RAW)) if buf.len() == count * size => Ok(buf),
+        _ => Err(herr(ErrorCode::BadRequest, "liste de morceaux attendue")),
+    }
+}
+
+/// Envoie les blocs d'un fichier lus par `rx`, puis `ReadDone`. Si le client
+/// cesse de lire, l'écriture expire : `rx` est abandonné et le thread de
+/// lecture s'arrête de lui-même.
+async fn stream_file(
+    mut rx: tokio::sync::mpsc::Receiver<io::Result<ReadItem>>,
+    send: &mut SendStream,
+    state: &State,
+    session: &Session,
+    share_name: &str,
+) -> HResult<()> {
+    let mut frames = 0u32;
+    while let Some(item) = rx.recv().await {
+        match item? {
+            ReadItem::Chunk { kind, data, .. } => {
+                wire::write_frame(send, kind, &data).await?;
+                frames += 1;
+                if frames.is_multiple_of(REVOKE_CHECK_FRAMES) {
+                    still_allowed(state, session, share_name, false)?;
+                }
+            }
+            ReadItem::End { hash, bytes } => {
+                wire::write_msg(send, &Msg::ReadDone { hash, bytes }).await?;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sépare un chemin assaini en (dossier parent, nom d'un seul composant).
@@ -761,7 +889,7 @@ fn publish(pdir: &Dir, part: &Path, name: &Path, mode: WriteMode) -> HResult<()>
 }
 
 async fn handle_write(
-    state: &State,
+    state: &Arc<State>,
     session: &Session,
     sh: &Share,
     share_name: &str,
@@ -769,7 +897,8 @@ async fn handle_write(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> HResult<()> {
-    let WriteReq { rel, size, mtime, resume, mode, exec } = req;
+    let WriteReq { rel, size, mtime, resume, mode, exec, basis } = req;
+    let full_rel = rel.clone();
     let (parent, name) = split(&rel)?;
     // Même règle de nommage que le client (nom court par condensé si trop long).
     let part = part_path(&name);
@@ -790,7 +919,7 @@ async fn handle_write(
     .await?;
     wire::write_msg(send, &Msg::WriteReady { offset }).await?;
 
-    let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), None);
+    let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), None, basis);
     // Lecture par lots de paquets (voir `FrameReader`), avec le même délai
     // d'inactivité que le reste du serveur.
     let mut frames = proto::FrameReader::new(Some(wire::IDLE));
@@ -830,7 +959,9 @@ async fn handle_write(
         return Err(e);
     }
     let fsync = state.cfg.fsync;
-    blocking(move || {
+    let hash = w.hash;
+    let (st, sname) = (state.clone(), share_name.to_string());
+    let published = blocking(move || {
         if w.hash != expected.0 || w.bytes != expected.1 || offset + w.bytes != size {
             let _ = pdir.remove_file(&part);
             return Err(herr(ErrorCode::Integrity, "somme de contrôle BLAKE3 invalide : fichier rejeté"));
@@ -845,19 +976,29 @@ async fn handle_write(
             let _ = w.file.set_modified(unix_to_system_time(m));
         }
         // Le verrou (porté par `w.file`) reste détenu pendant la publication.
-        publish(&pdir, &part, &name, mode)?;
+        // Gros fichier qui en remplace un autre : publié sans attendre le
+        // disque, la RAM servant de tampon (voir `tier`).
+        let fast = !fsync && mode == WriteMode::Replace && st.publisher.replace(&sname, &full_rel, &pdir, &part, &name, &w.hash, size, &w.file)?;
+        if !fast {
+            publish(&pdir, &part, &name, mode)?;
+        }
+        let keep = w.file.try_clone().ok();
         drop(w.file);
         if fsync {
             // Rend le renommage lui-même durable. Le fichier est déjà publié :
             // un échec ici est journalisé, pas renvoyé (le client réessaierait).
-            if let Err(e) = pdir.try_clone().and_then(|d| d.into_std_file().sync_all()) {
+            if let Err(e) = fsutil::sync_dir_fd(&pdir) {
                 tracing::warn!("fsync du dossier impossible après publication : {e}");
             }
         }
-        Ok(())
+        Ok(keep)
     })
     .await?;
     wire::write_msg(send, &Msg::Ok).await?;
+    // Gros fichier : découpé d'avance, tant qu'il est en RAM (voir `sigcache`).
+    if let Some(f) = published {
+        state.sigs.precompute(f, hash);
+    }
     Ok(())
 }
 

@@ -2,7 +2,8 @@
 
 use crate::crypto::{self, Fingerprint, Identity};
 use crate::link::with_default_port;
-use crate::pipe::{self, ReadItem};
+use crate::delta::{self, Chunk};
+use crate::pipe::{self, Basis, ReadItem};
 use crate::proto::{self, CHUNK_SIZE, EXPORTER_LABEL, ErrorCode, MediaItem, Msg, PROTOCOL_VERSION, RemoteError, ShareInfo, WriteMode, kind};
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
@@ -10,6 +11,7 @@ use ferrite_core::{Entry, PART_SUFFIX, Progress, entry::{system_time_to_unix, un
 use quinn::{Connection, Endpoint};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +38,10 @@ pub struct Client {
     pub fingerprint: Fingerprint,
     pub addr: SocketAddr,
     pub host: String,
+    /// Serveur sans transfert différentiel (version antérieure) : on n'essaie plus.
+    delta_off: AtomicBool,
+    /// Octets qui n'ont pas eu à voyager grâce au transfert différentiel.
+    delta_saved: AtomicU64,
 }
 
 async fn resolve(host: &str) -> Result<SocketAddr> {
@@ -82,7 +88,7 @@ impl Client {
             Err(_) => return Err(anyhow!("délai d'authentification dépassé").into()),
             Ok(r) => r?,
         };
-        Ok(Client { endpoint, conn, user, shares, fingerprint, addr, host })
+        Ok(Client { endpoint, conn, user, shares, fingerprint, addr, host, delta_off: AtomicBool::new(false), delta_saved: AtomicU64::new(0) })
     }
 
     /// Récupère l'empreinte d'un serveur sans s'authentifier (première connexion).
@@ -237,8 +243,30 @@ impl Client {
         self.expect_ok(&Msg::Rename { share: share.into(), from: from.into(), to: to.into() }).await
     }
 
+    /// Le transfert différentiel vaut-il d'être tenté avec ce serveur ?
+    pub fn delta_enabled(&self) -> bool {
+        !self.delta_off.load(Ordering::Relaxed)
+    }
+
+    /// Le serveur ne sait pas faire de différentiel (ou a échoué de façon
+    /// inexpliquée) : envois complets désormais.
+    pub fn disable_delta(&self) {
+        self.delta_off.store(true, Ordering::Relaxed);
+    }
+
+    /// Octets épargnés au réseau par le transfert différentiel depuis la connexion.
+    pub fn delta_saved(&self) -> u64 {
+        self.delta_saved.load(Ordering::Relaxed)
+    }
+
     /// Télécharge un fichier vers `dest` (écrit dans un `.nom.ferrite-part`
     /// caché, vérifié en BLAKE3, puis renommé de façon atomique).
+    ///
+    /// `basis` : version locale existante du fichier et taille du fichier
+    /// distant ; seules les parties qui diffèrent voyagent (transfert
+    /// différentiel, sans reprise). Le découpage suit la taille distante,
+    /// comme celui que le serveur garde en cache.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_file(
         &self,
         share: &str,
@@ -247,12 +275,59 @@ impl Client {
         compress: bool,
         resume: bool,
         progress: &Arc<Progress>,
+        basis: Option<(&Path, u64)>,
+    ) -> Result<()> {
+        let tally = Arc::new(AtomicU64::new(0));
+        let delta = basis.is_some();
+        let res = self.download_inner(share, remote, dest, compress, resume, progress, basis, &tally).await;
+        if res.is_err() && delta {
+            // Les octets reconstruits ne comptent plus : l'envoi complet les recomptera.
+            progress.sub_bytes(tally.load(Ordering::Relaxed));
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_inner(
+        &self,
+        share: &str,
+        remote: &str,
+        dest: &Path,
+        compress: bool,
+        resume: bool,
+        progress: &Arc<Progress>,
+        basis: Option<(&Path, u64)>,
+        tally: &pipe::Tally,
     ) -> Result<()> {
         let part = part_path(dest);
+        // Différentiel : découpage de la version locale (disque local, rapide).
+        let delta = match basis {
+            Some((b, remote_size)) => {
+                let b = b.to_path_buf();
+                let (file, avg, chunks) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let f = std::fs::File::open(&b)?;
+                    let avg = delta::average_for(remote_size);
+                    let chunks = delta::signature(&f, avg)?;
+                    Ok((f, avg, chunks))
+                })
+                .await??;
+                Some((file, avg, chunks))
+            }
+            None => None,
+        };
+        let resume = resume && delta.is_none();
         let want_offset = if resume { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) } else { 0 };
         let (mut send, mut recv) = self.conn.open_bi().await?;
-        proto::write_msg(&mut send, &Msg::Read { share: share.into(), path: remote.into(), offset: want_offset, compress })
-            .await?;
+        match &delta {
+            Some((_, avg, chunks)) => {
+                let msg = Msg::ReadDelta { share: share.into(), path: remote.into(), compress, avg: *avg, count: chunks.len() as u32 };
+                proto::write_msg(&mut send, &msg).await?;
+                proto::write_frame(&mut send, kind::RAW, &delta::encode_hashes(chunks)).await?;
+            }
+            None => {
+                proto::write_msg(&mut send, &Msg::Read { share: share.into(), path: remote.into(), offset: want_offset, compress }).await?;
+            }
+        }
         send.finish()?;
         let (size, mtime, offset, exec) = match proto::check(proto::read_msg(&mut recv).await?)? {
             Msg::ReadStart { size, mtime, offset, exec } => (size, mtime, offset, exec),
@@ -273,7 +348,9 @@ impl Client {
             file.set_len(offset)?;
         }
         progress.add_bytes(offset);
-        let (tx, writer) = pipe::spawn_writer(file, offset, Some(size - offset), Some(progress.clone()));
+        let is_delta = delta.is_some();
+        let basis = delta.map(|(file, _, chunks)| Basis { file, chunks: chunks.iter().map(|c| (c.offset, c.len)).collect() });
+        let (tx, writer) = pipe::spawn_writer_counted(file, offset, Some(size - offset), Some(progress.clone()), basis, Some(tally.clone()));
 
         let mut cancel = Canceller::new(progress);
         let mut frames = proto::FrameReader::new(None);
@@ -317,7 +394,9 @@ impl Client {
             // Contenu faux : inutile de le garder pour une reprise. Les octets
             // comptés sont retirés : l'appelant peut relancer depuis zéro.
             guard.armed = true;
-            progress.sub_bytes(offset + w.bytes);
+            if !is_delta {
+                progress.sub_bytes(offset + w.bytes);
+            }
             return Err(RemoteError { code: ErrorCode::Integrity, message: "somme de contrôle BLAKE3 invalide".into() }.into());
         }
         if exec {
@@ -326,14 +405,39 @@ impl Client {
         if let Some(m) = mtime {
             let _ = w.file.set_modified(unix_to_system_time(m));
         }
+        let copied = w.copied;
         drop(w);
         std::fs::rename(&part, dest).with_context(|| format!("renommage vers {}", dest.display()))?;
         guard.armed = false;
+        self.delta_saved.fetch_add(copied, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Empreintes des morceaux d'un fichier du serveur (version de base d'un
+    /// envoi différentiel) et la taille moyenne de morceau choisie.
+    async fn signature(&self, share: &str, path: &str) -> Result<(u32, Vec<Chunk>)> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        proto::write_msg(&mut send, &Msg::Signature { share: share.into(), path: path.into() }).await?;
+        send.finish()?;
+        let (avg, count) = match proto::check(proto::read_msg(&mut recv).await?)? {
+            Msg::SignatureResult { avg, count } => (avg, count as usize),
+            other => bail!("réponse inattendue : {other:?}"),
+        };
+        let mut frames = proto::FrameReader::new(None);
+        let (mut lengths, mut hashes) = (Vec::new(), Vec::new());
+        for buf in [&mut lengths, &mut hashes] {
+            if frames.read_frame(&mut recv, buf, proto::MAX_FRAME).await? != Some(kind::RAW) {
+                bail!("signature attendue");
+            }
+        }
+        Ok((avg, delta::decode_signature(&lengths, &hashes, count)?))
     }
 
     /// Envoie un fichier local. Le serveur écrit dans un fichier partiel, vérifie
     /// le BLAKE3 du fichier complet puis renomme de façon atomique.
+    ///
+    /// `basis` : fichier existant du partage dont le nouveau diffère peu ;
+    /// seules les parties modifiées voyagent (transfert différentiel).
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_file(
         &self,
@@ -344,24 +448,36 @@ impl Client {
         compress: bool,
         resume: bool,
         progress: &Arc<Progress>,
+        basis: Option<&str>,
     ) -> Result<()> {
         let file = std::fs::File::open(local).with_context(|| format!("ouverture de {}", local.display()))?;
         let md = file.metadata()?;
         let size = md.len();
         let mtime = md.modified().ok().map(system_time_to_unix);
         let exec = pipe::is_exec(&md);
+        // Différentiel : empreintes de la version du serveur d'abord.
+        let delta = match basis {
+            Some(b) => Some((b, self.signature(share, b).await?)),
+            None => None,
+        };
+        let resume = resume && delta.is_none();
         let (mut send, mut recv) = self.conn.open_bi().await?;
-        proto::write_msg(
-            &mut send,
-            &Msg::Write { share: share.into(), path: remote.into(), size, mtime, resume, mode, exec },
-        )
-        .await?;
+        match &delta {
+            Some((b, (_, chunks))) => {
+                let msg = Msg::WriteDelta { share: share.into(), path: remote.into(), size, mtime, mode, exec, basis: (*b).into(), count: chunks.len() as u32 };
+                proto::write_msg(&mut send, &msg).await?;
+                proto::write_frame(&mut send, kind::RAW, &delta::encode_lengths(chunks)).await?;
+            }
+            None => {
+                proto::write_msg(&mut send, &Msg::Write { share: share.into(), path: remote.into(), size, mtime, resume, mode, exec }).await?;
+            }
+        }
         // Sans reprise, le serveur commence forcément à 0 : les données partent
         // tout de suite, sans attendre `WriteReady` (un aller-retour réseau de
         // gagné par fichier — décisif pour des milliers de petits fichiers sur
         // Internet). Le serveur les trouve dans le flux une fois prêt ; s'il
         // refuse, il ferme le flux et sa réponse d'erreur est lue plus bas.
-        let eager = !resume;
+        let eager = !resume && delta.is_none();
         let offset = if eager {
             0
         } else {
@@ -372,16 +488,29 @@ impl Client {
         };
         progress.add_bytes(offset);
         let mut counted = offset;
-        let mut rx = pipe::spawn_reader(file, offset, Some(size - offset), compress);
+        let mut saved = 0u64;
+        let mut rx = match delta {
+            Some((_, (avg, chunks))) => {
+                let mut have = std::collections::HashMap::with_capacity(chunks.len());
+                for (i, c) in chunks.iter().enumerate() {
+                    have.entry(c.hash).or_insert(i as u32);
+                }
+                delta::spawn_delta_reader(file, avg, have, compress, None)
+            }
+            None => pipe::spawn_reader(file, offset, Some(size - offset), compress),
+        };
 
         let mut cancel = Canceller::new(progress);
         let sent: Result<()> = async {
             loop {
                 match cancel.run(async { Ok(rx.recv().await) }).await? {
-                    Some(Ok(ReadItem::Chunk { kind, data, raw_len })) => {
-                        cancel.run(proto::write_frame(&mut send, kind, &data)).await?;
+                    Some(Ok(ReadItem::Chunk { kind: k, data, raw_len })) => {
+                        cancel.run(proto::write_frame(&mut send, k, &data)).await?;
                         progress.add_bytes(raw_len as u64);
                         counted += raw_len as u64;
+                        if k == kind::COPY {
+                            saved += raw_len as u64;
+                        }
                     }
                     Some(Ok(ReadItem::End { hash, bytes })) => {
                         cancel.run(proto::write_msg(&mut send, &Msg::WriteDone { hash, bytes })).await?;
@@ -439,6 +568,8 @@ impl Client {
         if result.is_err() {
             // Fichier non écrit : ses octets ne comptent pas (une relance les recomptera).
             progress.sub_bytes(counted);
+        } else {
+            self.delta_saved.fetch_add(saved, Ordering::Relaxed);
         }
         result
     }

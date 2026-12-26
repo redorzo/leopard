@@ -129,6 +129,43 @@ fn raw_rename_excl(_: libc::c_int, _: &CStr, _: libc::c_int, _: &CStr) -> io::Re
     Err(io::Error::new(io::ErrorKind::Unsupported, "renommage exclusif indisponible"))
 }
 
+/// `fsync` d'un dossier ouvert dans le bac à sable. Sous Linux, `cap-std`
+/// ouvre les dossiers en `O_PATH`, sur lequel `fsync` échoue (`EBADF`) : on
+/// rouvre « . » en lecture, relativement à ce descripteur.
+pub fn sync_dir_fd(dir: &impl AsRawFd) -> io::Result<()> {
+    let dot = CString::new(".").unwrap();
+    // SAFETY : chaîne C valide, descripteur ouvert pendant l'appel ; le
+    // descripteur obtenu est aussitôt confié à un `File`.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), dot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY : `fd` vient d'être ouvert et n'appartient à personne d'autre.
+    let f = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    f.sync_all()
+}
+
+/// Échange atomique de deux entrées d'un même dossier ouvert
+/// (`renameat2(RENAME_EXCHANGE)` / `renameatx_np(RENAME_SWAP)`). Sur ext4,
+/// contrairement à un renommage qui écrase, il n'attend pas que les données
+/// du fichier soient écrites sur le disque.
+pub fn exchange(dir: &impl AsRawFd, a: &Path, b: &Path) -> io::Result<()> {
+    let (ca, cb) = (cname(a)?, cname(b)?);
+    let fd = dir.as_raw_fd();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY : chaînes C valides, descripteur ouvert pendant l'appel.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, fd, ca.as_ptr(), fd, cb.as_ptr(), libc::RENAME_EXCHANGE) as libc::c_int };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // SAFETY : chaînes C valides, descripteur ouvert pendant l'appel.
+    let r = unsafe { libc::renameatx_np(fd, ca.as_ptr(), fd, cb.as_ptr(), libc::RENAME_SWAP) };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+    let r = {
+        let _ = (fd, ca, cb);
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "échange atomique indisponible"));
+    };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Renommage classique (peut écraser) entre deux dossiers ouverts.
 pub fn rename_at(fd_from: &impl AsRawFd, from: &Path, fd_to: &impl AsRawFd, to: &Path) -> io::Result<()> {
     let (cf, ct) = (cname(from)?, cname(to)?);
@@ -143,6 +180,17 @@ pub fn rename_at(fd_from: &impl AsRawFd, from: &Path, fd_to: &impl AsRawFd, to: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sous Linux, un dossier ouvert par `cap-std` (`O_PATH`) refuse `fsync` :
+    /// `sync_dir_fd` doit quand même réussir.
+    #[test]
+    fn directory_sync_works_on_sandboxed_dirs() {
+        let d = tmpdir("syncdir");
+        let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+        sync_dir_fd(&dir).unwrap();
+        sync_dir_fd(&dir.open_dir(".").unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ferrite-fsutil-{tag}-{}", std::process::id()));
@@ -169,7 +217,10 @@ mod tests {
         let l1 = lock_file(&d.join("l.lock"), Duration::ZERO).unwrap();
         assert!(lock_file(&d.join("l.lock"), Duration::from_millis(50)).is_err(), "verrou déjà pris");
         drop(l1);
-        assert!(lock_file(&d.join("l.lock"), Duration::ZERO).is_ok());
+        // Un processus lancé au même moment par un autre test (fork, puis exec)
+        // garde une copie du descripteur, donc le verrou, jusqu'à son exec :
+        // quelques ms d'attente tolérées.
+        assert!(lock_file(&d.join("l.lock"), Duration::from_secs(2)).is_ok());
 
         sync_dir(&d).expect("fsync d'un dossier (F_FULLFSYNC sous macOS)");
         write_atomic(&d.join("w"), b"un").unwrap();

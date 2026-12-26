@@ -272,7 +272,7 @@ pub unsafe extern "C" fn ferrite_download(
         if token != 0 {
             transfers().lock().map_err(|_| FfiError::other("verrou"))?.insert(token, p.clone());
         }
-        let res = rt().block_on(c.download_file(&share, &path, &dest, false, true, &p));
+        let res = rt().block_on(c.download_file(&share, &path, &dest, false, true, &p, None));
         if token != 0
             && let Ok(mut t) = transfers().lock() {
                 t.remove(&token);

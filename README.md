@@ -129,6 +129,8 @@ L'interface ne bloque jamais : tout ce qui touche au disque ou au réseau tourne
 - Contrôle de congestion **BBR** et grandes fenêtres : plein débit même en Wi-Fi, en 4G ou sur une longue distance, sans s'effondrer au premier paquet perdu.
 - Envoi groupé des paquets UDP sur macOS (`sendmsg_x`/`recvmsg_x`) pour le serveur et la CLI.
 - Compression **zstd adaptative** : activée pour ce qui se compresse (texte, journaux, code), coupée automatiquement pour les photos, vidéos et archives.
+- **Transfert différentiel** : quand une version du fichier existe déjà de l'autre côté (machine virtuelle, base de données, catalogue photo, archive retouchée…), seules ses parties modifiées voyagent. Les deux côtés découpent le fichier selon son contenu (FastCDC) : une insertion au début ne décale pas tout. Automatique à partir de 4 Mio, en envoi comme en réception, y compris quand l'ancienne version est gardée à côté de la nouvelle.
+- **RAM et SSD comme tampons** côté serveur : jusqu'à 512 Mo reçus en avance quand le disque est occupé, publication des gros fichiers remplacés sans attendre le disque, et cache des découpages sur SSD (voir « Mettre le serveur sur Internet »). Sur un NAS à disques durs, une réception différentielle de 4,3 Go ne lit que les 0,4 Go modifiés.
 - **Reprise** des transferts interrompus, et vérification d'intégrité **BLAKE3** de chaque fichier complet.
 - Écriture dans un fichier partiel caché, publié par un renommage atomique : jamais de fichier à moitié copié qui ressemble à un vrai.
 
@@ -162,7 +164,12 @@ Si un appareil inconnu se connecte sans invitation, l'app affiche sa clé publiq
 3. **Derrière un CGNAT** (fréquent en 4G et chez certains opérateurs fibre) : passer par Tailscale/WireGuard, ou un petit VPS.
 4. **Vérifier l'empreinte** : `ferrite-server fingerprint` sur le serveur doit correspondre à ce qu'affiche le client.
 
-Réglages utiles dans `~/.ferrite-server/config.toml` : `max_connections`, `max_connections_per_ip`, `max_auth_failures`, `ban_seconds`, `handshake_timeout_secs`, `require_address_validation`, `fsync`, `thumb_cache_mb`, `prepare_on_start`.
+Réglages utiles dans `~/.ferrite-server/config.toml` : `max_connections`, `max_connections_per_ip`, `max_auth_failures`, `ban_seconds`, `handshake_timeout_secs`, `require_address_validation`, `fsync`, `thumb_cache_mb`, `prepare_on_start`, `signature_cache_mb` (cache des découpages pour le transfert différentiel, 1 Go par défaut, 0 pour le désactiver), `signature_precompute_mb` (taille à partir de laquelle un fichier reçu est découpé d'avance, 64 Mo par défaut).
+
+**RAM et SSD comme tampons.** Placez le dossier du serveur (`~/.ferrite-server`) sur un SSD, même si les partages sont sur des disques durs :
+
+- **RAM** : un fichier reçu est écrit en mémoire à la vitesse du réseau, et le disque le rattrape en parallèle. Sous Linux, un gros fichier qui en remplace un autre est publié sans attendre le disque : ext4, lui, attendrait que tout soit écrit (8 s pour 2 Go sur un disque dur). L'ancienne version reste cachée à côté jusqu'à ce que la nouvelle soit réellement écrite, et un journal sur le SSD note chaque publication en attente. Après une coupure de courant, chaque fichier remplacé est soit la nouvelle version vérifiée, soit la précédente, jamais un mélange. Avec `fsync = true`, le serveur attend au contraire que chaque fichier soit sur le disque avant de confirmer.
+- **SSD** : le découpage des gros fichiers (transfert différentiel) y est gardé, calculé juste après leur réception, pendant qu'ils sont encore en RAM. Un nouvel envoi différentiel ne relit alors rien sur le disque dur, et une réception différentielle n'y lit que les parties modifiées.
 
 Gérer le serveur :
 
@@ -210,7 +217,7 @@ Tout est expliqué dans [apps/FerritePhotos/README.md](apps/FerritePhotos/README
 cargo test -p ferrite-core -p ferrite-net -p ferrite-server -p ferrite-app
 ```
 
-Les tests de bout en bout (`crates/ferrite-server/tests/e2e.rs`) lancent un vrai serveur et vérifient notamment : détection d'un serveur usurpé, invitation à usage unique, refus des `..` et des liens symboliques qui sortent d'un partage, transferts parallèles dans les deux sens, reprise, partage en lecture seule, révocation instantanée.
+Les tests de bout en bout (`crates/ferrite-server/tests/e2e.rs`) lancent un vrai serveur et vérifient notamment : détection d'un serveur usurpé, invitation à usage unique, refus des `..` et des liens symboliques qui sortent d'un partage, transferts parallèles dans les deux sens, reprise, partage en lecture seule, révocation instantanée, transfert différentiel dans les deux sens, publication rapide et cache des découpages. Des tests unitaires rejouent chaque état possible après une coupure de courant pendant une publication.
 
 ---
 

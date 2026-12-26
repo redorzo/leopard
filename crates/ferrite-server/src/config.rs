@@ -33,6 +33,12 @@ pub struct Config {
     /// Au démarrage, indexer les photos et vidéos de chaque partage puis
     /// préparer leurs miniatures, en tâche de fond et à basse priorité.
     pub prepare_on_start: bool,
+    /// Cache des découpages pour le transfert différentiel, en Mio, dans le
+    /// dossier du serveur (idéalement sur SSD). 0 : désactivé.
+    pub signature_cache_mb: u64,
+    /// Les fichiers reçus d'au moins cette taille (Mio) sont découpés d'avance,
+    /// pendant qu'ils sont encore en RAM.
+    pub signature_precompute_mb: u64,
     #[serde(rename = "share")]
     pub shares: Vec<ShareConfig>,
 }
@@ -52,6 +58,8 @@ impl Default for Config {
             fsync: false,
             thumb_cache_mb: 5 * 1024,
             prepare_on_start: true,
+            signature_cache_mb: 1024,
+            signature_precompute_mb: 64,
             shares: Vec::new(),
         }
     }

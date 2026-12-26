@@ -306,6 +306,10 @@ async fn open(link: &Link) -> Result<Arc<Client>> {
 
 /// `FERRITE_STATS=1` : statistiques QUIC détaillées après un transfert (diagnostic).
 fn print_stats(c: &Client) {
+    let saved = c.delta_saved();
+    if saved > 0 {
+        println!("Transfert différentiel : {} déjà présents de l'autre côté, non renvoyés.", format_size(saved));
+    }
     if std::env::var_os("FERRITE_STATS").is_some() {
         eprintln!("{:#?}", c.stats());
     }
