@@ -5,7 +5,7 @@ use crate::jobs::{After, Job, JobUiAction};
 use crate::location::Location;
 use crate::macos::{self, Icons};
 use crate::pane::{DragItems, Pane, PaneAction, PaneCtx, location_title};
-use crate::servers::{ConnState, ServerSlot};
+use crate::servers::{ConnState, ServerSlot, denied_help};
 use crate::settings::{SavedServer, Settings, ViewMode};
 use crate::theme::{self, Pal, Weight};
 use eframe::egui::{
@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 /// Messages des tâches de fond vers l'interface.
 pub enum Event {
     Listing { pane: usize, seq: u64, result: Result<Vec<Entry>, String>, free: Option<u64> },
-    Connected { server: usize, result: Result<Arc<Client>, ConnectError>, invite: Option<String> },
+    /// Issue de la tentative de connexion n° `attempt` (voir [`ServerSlot::begin_connect`]).
+    Connected { server: usize, attempt: u64, result: Result<Arc<Client>, ConnectError> },
     OpDone { refresh: Vec<Location>, error: Option<String>, reselect: Option<(usize, String)>, rename_after: Option<(usize, String)> },
 }
 
@@ -52,7 +53,6 @@ struct ConnectDialog {
 struct TrustPrompt {
     server: usize,
     fp: Fingerprint,
-    invite: Option<String>,
 }
 
 struct RenameDialog {
@@ -281,18 +281,28 @@ impl FerriteApp {
             return;
         };
         let slot = &mut self.servers[idx];
-        slot.state = ConnState::Connecting;
-        let (host, fp, invite) = (slot.host.clone(), slot.fingerprint, slot.invite.take());
+        // L'invitation reste sur l'emplacement jusqu'à ce que le serveur
+        // l'accepte ou la refuse : voir `ServerSlot::end_connect`.
+        let (attempt, invite) = slot.begin_connect();
+        let (host, fp) = (slot.host.clone(), slot.fingerprint);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let device = store::device_name();
             let result = Client::connect(&host, fp, &identity, invite.as_deref(), &device).await.map(Arc::new);
-            let _ = tx.send(Event::Connected { server: idx, result, invite });
+            let _ = tx.send(Event::Connected { server: idx, attempt, result });
             ctx.request_repaint();
         });
     }
 
-    fn on_connected(&mut self, server: usize, result: Result<Arc<Client>, ConnectError>, invite: Option<String>) {
+    fn on_connected(&mut self, server: usize, attempt: u64, result: Result<Arc<Client>, ConnectError>) {
+        if !self.servers[server].end_connect(attempt, result.as_ref().err()) {
+            // Tentative dépassée (déconnexion, lien d'invitation collé
+            // entre-temps) : son résultat ne doit rien écraser.
+            if let Ok(client) = result {
+                client.close();
+            }
+            return;
+        }
         match result {
             Ok(client) => {
                 let slot = &mut self.servers[server];
@@ -316,7 +326,7 @@ impl FerriteApp {
             }
             Err(ConnectError::UnknownServer(fp)) => {
                 self.servers[server].state = ConnState::Disconnected;
-                self.trust = Some(TrustPrompt { server, fp, invite });
+                self.trust = Some(TrustPrompt { server, fp });
             }
             Err(ConnectError::FingerprintMismatch { expected, got }) => {
                 let name = self.servers[server].name.clone();
@@ -373,9 +383,10 @@ impl FerriteApp {
         if let Some(fp) = link.fingerprint {
             slot.fingerprint = Some(fp);
         }
-        if link.invite.is_some() {
-            slot.invite = link.invite.clone();
-            slot.disconnect();
+        if let Some(token) = link.invite.clone() {
+            // Toujours une nouvelle connexion, avec le jeton : une tentative
+            // déjà en cours (sans lui) est abandonnée, son résultat ignoré.
+            slot.set_invite(token);
         }
         let target = match &link.share {
             Some(share) => Location::Remote { server: idx, share: share.clone(), path: link.path.clone() },
@@ -858,7 +869,7 @@ impl FerriteApp {
                         }
                     }
                 }
-                Event::Connected { server, result, invite } => self.on_connected(server, result, invite),
+                Event::Connected { server, attempt, result } => self.on_connected(server, attempt, result),
                 Event::OpDone { refresh, error, reselect, rename_after } => {
                     if let Some(e) = error {
                         self.toast(e, true);
@@ -1391,7 +1402,6 @@ impl FerriteApp {
                 Some(true) => {
                     let slot = &mut self.servers[t.server];
                     slot.fingerprint = Some(t.fp);
-                    slot.invite = t.invite.clone();
                     let _ = self.known.set(&host, t.fp);
                     self.connect_server(t.server);
                 }
@@ -1418,21 +1428,29 @@ impl FerriteApp {
             }
         }
 
-        // Accès refusé : on montre la clé de l'appareil à transmettre.
+        // Accès refusé : on montre la commande à exécuter sur le serveur, ou
+        // la clé de l'appareil à transmettre.
         if let Some((name, reason)) = self.denied.take() {
             let mut close = false;
             let pk = self.identity.as_ref().map(|i| i.public_key_string()).unwrap_or_default();
+            let help = denied_help(&reason, &pk);
             let resp = sheet(ctx, "denied").show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.heading(format!("Accès refusé par « {name} »"));
                 ui.add_space(6.0);
-                ui.label(reason.as_str());
+                ui.label(help.text.as_str());
                 ui.add_space(8.0);
-                ui.label("Clé publique de cet appareil :");
+                let copy = match &help.command {
+                    Some(cmd) => cmd.as_str(),
+                    None => {
+                        ui.label("Clé publique de cet appareil :");
+                        pk.as_str()
+                    }
+                };
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(&pk).monospace().small()).wrap());
+                    ui.add(egui::Label::new(RichText::new(copy).monospace().small()).wrap());
                     if ui.small_button("Copier").clicked() {
-                        ui.ctx().copy_text(pk.clone());
+                        ui.ctx().copy_text(copy.to_string());
                     }
                 });
                 ui.add_space(14.0);
