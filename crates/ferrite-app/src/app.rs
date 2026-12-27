@@ -95,6 +95,8 @@ pub struct FerriteApp {
     confirm_delete: Option<DeleteConfirm>,
     settings_open: bool,
     was_focused: bool,
+    /// Tab reçu ce tour-ci (retiré des événements avant egui, voir `raw_input_hook`).
+    tab_pressed: bool,
     title: String,
     icons: Icons,
 }
@@ -153,6 +155,7 @@ impl FerriteApp {
             confirm_delete: None,
             settings_open: false,
             was_focused: true,
+            tab_pressed: false,
             title: String::new(),
             icons: Icons::default(),
         };
@@ -1239,7 +1242,7 @@ impl FerriteApp {
             || self.confirm_delete.is_some();
         let keyboard_ok = !ui.ctx().text_edit_focused() && !modal_open;
         let dual = self.settings.dual_pane;
-        if dual && keyboard_ok && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+        if std::mem::take(&mut self.tab_pressed) && dual && keyboard_ok {
             self.active = 1 - self.active;
         }
         if keyboard_ok {
@@ -1686,6 +1689,29 @@ impl FerriteApp {
 }
 
 impl eframe::App for FerriteApp {
+    /// Le clavier appartient aux panneaux, comme dans le Finder. Sans ce filtre,
+    /// egui donne le focus aux boutons avec Tab et les flèches, puis Entrée ou
+    /// Espace « clique » le bouton focalisé : Tab puis Entrée ouvrait un
+    /// emplacement de la barre latérale au lieu de la sélection. Les champs de
+    /// texte gardent leur comportement (Tab passe au champ suivant).
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let nav = |k: &Key| matches!(k, Key::Tab | Key::Enter | Key::Space | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight);
+        let keys = raw_input.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if nav(key)));
+        if keys && let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        raw_input.events.retain(|e| match e {
+            egui::Event::Key { key: Key::Tab, pressed, modifiers, .. } if !modifiers.command && !modifiers.alt && !modifiers.ctrl => {
+                self.tab_pressed |= *pressed;
+                false
+            }
+            _ => true,
+        });
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(debug_assertions)]
