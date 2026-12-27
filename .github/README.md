@@ -1,10 +1,12 @@
+<p align="center"><img src="../docs/logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **A better Finder for macOS, written in Rust, built to copy fast over the network, with its own secure file server that you can safely put on the Internet.**
 
 **English** · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Name.** Leopard is the project's public name. The app, the binaries and the Rust crates still carry the working name **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) until the rename lands. The commands below use the current names.
+> **Name.** Leopard is the name of the project; **Ferrite** is the name of its transfer protocol. For now the app, the binaries and the Rust crates still carry the Ferrite name (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), and the commands below use these names.
 
 Four pieces share the same engine:
 

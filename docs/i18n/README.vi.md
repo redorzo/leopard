@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **Một Finder tốt hơn cho macOS, viết bằng Rust, được xây dựng để sao chép nhanh qua mạng, kèm máy chủ tệp bảo mật riêng mà bạn có thể yên tâm đưa lên Internet.**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · **Tiếng Việt** · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Tên gọi.** Leopard là tên công khai của dự án. Ứng dụng, các tệp thực thi và các crate Rust vẫn mang tên tạm **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) cho đến khi việc đổi tên hoàn tất. Các lệnh bên dưới dùng tên hiện tại.
+> **Tên gọi.** Leopard là tên của dự án; **Ferrite** là tên giao thức truyền tải của nó. Hiện tại, ứng dụng, các tệp nhị phân và các crate Rust vẫn mang tên Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), và các lệnh bên dưới dùng những tên này.
 
 Bốn thành phần dùng chung một engine:
 

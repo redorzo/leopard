@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **macOS için daha iyi bir Finder: Rust ile yazıldı, ağ üzerinden hızlı kopyalamak için tasarlandı ve internete güvenle açabileceğiniz kendi güvenli dosya sunucusuyla birlikte geliyor.**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · **Türkçe** · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Ad.** Leopard, projenin herkese açık adıdır. Uygulama, ikili dosyalar ve Rust crate'leri, yeniden adlandırma tamamlanana kadar hâlâ **Ferrite** çalışma adını taşıyor (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`). Aşağıdaki komutlar mevcut adları kullanır.
+> **Ad.** Leopard projenin adı, **Ferrite** ise aktarım protokolünün adıdır. Şimdilik uygulama, ikili dosyalar ve Rust crate'leri hâlâ Ferrite adını taşıyor (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) ve aşağıdaki komutlar bu adları kullanıyor.
 
 Aynı motoru paylaşan dört bileşen var:
 

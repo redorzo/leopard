@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **Кращий Finder для macOS, написаний на Rust, створений для швидкого копіювання мережею, із власним захищеним файловим сервером, який можна безпечно виставити в інтернет.**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · **Українська** · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Назва.** Leopard — публічна назва проєкту. Застосунок, бінарні файли та крейти Rust поки що мають робочу назву **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), доки не завершиться перейменування. Команди нижче використовують поточні назви.
+> **Назва.** Leopard — назва проєкту, а **Ferrite** — назва його протоколу передавання. Поки що застосунок, виконувані файли й крейти Rust досі мають назву Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), і команди нижче використовують ці назви.
 
 Чотири компоненти працюють на одному рушії:
 

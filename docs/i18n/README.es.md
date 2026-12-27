@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **Un Finder mejor para macOS, escrito en Rust, pensado para copiar rápido por la red, con su propio servidor de archivos seguro que se puede exponer a Internet sin riesgo.**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · **Español** · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Nombre.** Leopard es el nombre público del proyecto. La app, los binarios y los crates de Rust siguen llevando el nombre de trabajo **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) hasta que se complete el cambio de nombre. Los comandos de abajo usan los nombres actuales.
+> **Nombre.** Leopard es el nombre del proyecto; **Ferrite** es el nombre de su protocolo de transferencia. Por ahora, la app, los binarios y los crates de Rust siguen llevando el nombre Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), y los comandos de abajo usan esos nombres.
 
 Cuatro piezas comparten el mismo motor:
 

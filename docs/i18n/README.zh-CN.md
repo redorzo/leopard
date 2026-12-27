@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **一个更好的 macOS Finder：用 Rust 编写，专为通过网络快速复制而打造，并自带一个可以放心暴露在公网上的安全文件服务器。**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · **简体中文** · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **名称说明。** Leopard 是本项目的公开名称。在更名完成之前，应用、二进制文件和 Rust crate 仍沿用开发代号 **Ferrite**（`Ferrite.app`、`ferrite-server`、`ferrite`、`ferrite-*`）。下文中的命令使用的是当前名称。
+> **名称说明。** Leopard 是项目的名称，**Ferrite** 是其传输协议的名称。目前，应用、二进制文件和 Rust crate 仍沿用 Ferrite 这个名字（`Ferrite.app`、`ferrite-server`、`ferrite`、`ferrite-*`），下文的命令也使用这些名称。
 
 四个组件共用同一个引擎：
 

@@ -1,3 +1,5 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **مدير ملفات أفضل من Finder لنظام macOS، مكتوب بلغة Rust، ومصمَّم للنسخ السريع عبر الشبكة، مع خادم ملفات آمن خاص به يمكنك وضعه على الإنترنت بأمان.**
@@ -5,7 +7,7 @@
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · **العربية** · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 <div dir="rtl">
 
-> **الاسم.** Leopard هو الاسم العام للمشروع. لا يزال التطبيق والملفات التنفيذية وحزم Rust ‏(crates) تحمل اسم العمل **Ferrite** ‏(`Ferrite.app`، `ferrite-server`، `ferrite`، `ferrite-*`) إلى أن تكتمل إعادة التسمية. تستخدم الأوامر أدناه الأسماء الحالية.
+> **الاسم.** Leopard هو اسم المشروع، و**Ferrite** هو اسم بروتوكول النقل الخاص به. حاليًا، لا يزال التطبيق والملفات التنفيذية وحزم Rust ‏(crates) تحمل اسم Ferrite ‏(`Ferrite.app`، `ferrite-server`، `ferrite`، `ferrite-*`)، والأوامر أدناه تستخدم هذه الأسماء.
 
 أربعة مكوّنات تتشارك المحرّك نفسه:
 

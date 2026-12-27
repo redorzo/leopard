@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **Un Finder migliore per macOS, scritto in Rust, pensato per copiare velocemente in rete, con un proprio file server sicuro che puoi mettere su Internet senza rischi.**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · **Italiano** · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · [हिन्दी](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.hi.md) · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **Nome.** Leopard è il nome pubblico del progetto. L'app, i binari e i crate Rust portano ancora il nome di lavoro **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) finché la ridenominazione non sarà completata. I comandi qui sotto usano i nomi attuali.
+> **Nome.** Leopard è il nome del progetto; **Ferrite** è il nome del suo protocollo di trasferimento. Per ora l'app, i binari e i crate Rust portano ancora il nome Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) e i comandi qui sotto usano questi nomi.
 
 Quattro componenti condividono lo stesso motore:
 

@@ -1,10 +1,12 @@
+<p align="center"><img src="../logo.png" width="128" alt="Leopard"></p>
+
 # Leopard
 
 **macOS के लिए एक बेहतर Finder, Rust में लिखा गया, नेटवर्क पर तेज़ी से कॉपी करने के लिए बनाया गया, और साथ में अपना ख़ुद का सुरक्षित फ़ाइल सर्वर, जिसे आप बेफ़िक्र होकर इंटरनेट पर रख सकते हैं।**
 
 [English](https://github.com/redorzo/leopard) · [Français](https://github.com/redorzo/leopard/blob/main/README.md) · [Español](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.es.md) · [Deutsch](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.de.md) · [Italiano](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.it.md) · [Português](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pt-BR.md) · [Nederlands](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.nl.md) · [Polski](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.pl.md) · [Türkçe](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.tr.md) · [Русский](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ru.md) · [Українська](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.uk.md) · [العربية](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ar.md) · **हिन्दी** · [Bahasa Indonesia](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.id.md) · [Tiếng Việt](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.vi.md) · [简体中文](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.zh-CN.md) · [日本語](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ja.md) · [한국어](https://github.com/redorzo/leopard/blob/main/docs/i18n/README.ko.md)
 
-> **नाम।** Leopard प्रोजेक्ट का सार्वजनिक नाम है। नाम बदलने का काम पूरा होने तक ऐप, बाइनरी और Rust crates में अभी भी अस्थायी नाम **Ferrite** (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) ही है। नीचे दिए गए कमांड मौजूदा नामों का इस्तेमाल करते हैं।
+> **नाम.** Leopard इस प्रोजेक्ट का नाम है और **Ferrite** इसके ट्रांसफ़र प्रोटोकॉल का नाम है। फ़िलहाल ऐप, बाइनरी और Rust crates अब भी Ferrite नाम से ही हैं (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), और नीचे दी गई कमांड इन्हीं नामों का इस्तेमाल करती हैं।
 
 चार हिस्से एक ही इंजन साझा करते हैं:
 
