@@ -789,7 +789,7 @@ impl Pane {
         }
     }
 
-    /// Barre du chemin du Finder : « Macintosh HD › Utilisateurs › maxime ».
+    /// Barre du chemin du Finder : « Macintosh HD › Utilisateurs › alice ».
     fn path_bar_ui(&mut self, ui: &mut Ui, pc: &PaneCtx, icons: &mut Icons, actions: &mut Vec<PaneAction>) {
         let pal = pc.pal;
         let rect = ui.max_rect();
