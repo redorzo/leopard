@@ -21,3 +21,6 @@ build/
 *.pem
 *.der
 users.toml
+
+# Copies de travail et réglages locaux des sessions Claude Code
+.claude/
