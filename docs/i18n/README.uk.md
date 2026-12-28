@@ -8,6 +8,8 @@
 
 > **Назва.** Leopard — назва проєкту, а **Ferrite** — назва його протоколу передавання. Поки що застосунок, виконувані файли й крейти Rust досі мають назву Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), і команди нижче використовують ці назви.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Чотири компоненти працюють на одному рушії:
 
 | | Що | Де |

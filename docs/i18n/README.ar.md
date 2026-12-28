@@ -9,6 +9,8 @@
 
 > **الاسم.** Leopard هو اسم المشروع، و**Ferrite** هو اسم بروتوكول النقل الخاص به. حاليًا، لا يزال التطبيق والملفات التنفيذية وحزم Rust ‏(crates) تحمل اسم Ferrite ‏(`Ferrite.app`، `ferrite-server`، `ferrite`، `ferrite-*`)، والأوامر أدناه تستخدم هذه الأسماء.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 أربعة مكوّنات تتشارك المحرّك نفسه:
 
 | | ما هو | أين |

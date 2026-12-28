@@ -8,6 +8,8 @@
 
 > **Tên gọi.** Leopard là tên của dự án; **Ferrite** là tên giao thức truyền tải của nó. Hiện tại, ứng dụng, các tệp nhị phân và các crate Rust vẫn mang tên Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), và các lệnh bên dưới dùng những tên này.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Bốn thành phần dùng chung một engine:
 
 | | Là gì | Ở đâu |

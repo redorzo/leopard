@@ -8,6 +8,8 @@
 
 > **名称说明。** Leopard 是项目的名称，**Ferrite** 是其传输协议的名称。目前，应用、二进制文件和 Rust crate 仍沿用 Ferrite 这个名字（`Ferrite.app`、`ferrite-server`、`ferrite`、`ferrite-*`），下文的命令也使用这些名称。
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 四个组件共用同一个引擎：
 
 | | 是什么 | 位置 |

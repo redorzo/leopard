@@ -8,6 +8,8 @@
 
 > **Ad.** Leopard projenin adı, **Ferrite** ise aktarım protokolünün adıdır. Şimdilik uygulama, ikili dosyalar ve Rust crate'leri hâlâ Ferrite adını taşıyor (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`) ve aşağıdaki komutlar bu adları kullanıyor.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Aynı motoru paylaşan dört bileşen var:
 
 | | Ne | Nerede |

@@ -8,6 +8,8 @@
 
 > **Nama.** Leopard adalah nama proyek ini; **Ferrite** adalah nama protokol transfernya. Untuk saat ini, aplikasi, binary, dan crate Rust masih memakai nama Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), dan perintah di bawah memakai nama-nama tersebut.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Empat komponen berbagi mesin yang sama:
 
 | | Apa | Di mana |

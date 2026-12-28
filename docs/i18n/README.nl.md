@@ -8,6 +8,8 @@
 
 > **Naam.** Leopard is de naam van het project; **Ferrite** is de naam van het overdrachtsprotocol. Voorlopig dragen de app, de binaries en de Rust-crates nog de naam Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), en de commando's hieronder gebruiken die namen.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Vier onderdelen delen dezelfde engine:
 
 | | Wat | Waar |

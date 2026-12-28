@@ -8,6 +8,8 @@
 
 > **Nazwa.** Leopard to nazwa projektu, a **Ferrite** to nazwa jego protokołu przesyłania. Na razie aplikacja, pliki binarne i crate'y Rusta nadal noszą nazwę Ferrite (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), a poniższe polecenia używają tych nazw.
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 Cztery elementy korzystają z tego samego silnika:
 
 | | Co | Gdzie |

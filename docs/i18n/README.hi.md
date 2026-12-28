@@ -8,6 +8,8 @@
 
 > **नाम.** Leopard इस प्रोजेक्ट का नाम है और **Ferrite** इसके ट्रांसफ़र प्रोटोकॉल का नाम है। फ़िलहाल ऐप, बाइनरी और Rust crates अब भी Ferrite नाम से ही हैं (`Ferrite.app`, `ferrite-server`, `ferrite`, `ferrite-*`), और नीचे दी गई कमांड इन्हीं नामों का इस्तेमाल करती हैं।
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 चार हिस्से एक ही इंजन साझा करते हैं:
 
 | | क्या | कहाँ |

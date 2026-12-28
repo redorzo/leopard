@@ -8,6 +8,8 @@
 
 > **名前について。** Leopard はプロジェクトの名前で、**Ferrite** はその転送プロトコルの名前です。現時点では、アプリ、バイナリ、Rust クレートはまだ Ferrite という名前のままです（`Ferrite.app`、`ferrite-server`、`ferrite`、`ferrite-*`）。以下のコマンドもこれらの名前を使います。
 
+<p align="center"><img src="../screenshot.png" width="900" alt="Leopard"></p>
+
 4 つのコンポーネントが同じエンジンを共有しています：
 
 | | 内容 | 場所 |
