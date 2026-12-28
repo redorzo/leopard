@@ -23,6 +23,8 @@ Four pieces share the same engine:
 
 ## Quick start
 
+**Download:** the [latest release](https://github.com/redorzo/leopard/releases/latest) has the app for Apple Silicon Macs and the server and CLI for macOS and Linux (first launch on macOS: System Settings → Privacy & Security → Open Anyway). Or build everything yourself:
+
 Requirements: macOS 12 or later, [Rust](https://rustup.rs) 1.85 or later (edition 2024), Xcode command-line tools (`xcode-select --install`).
 
 ```bash
